@@ -1,0 +1,23 @@
+[package]
+name = "albion-rust-aodp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "AODP read API client (Track A) for Albion Rust"
+
+[lints]
+workspace = true
+
+[dependencies]
+albion-rust-core = { path = "../albion-rust-core" }
+reqwest = { workspace = true, features = ["gzip", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }

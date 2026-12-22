@@ -8,6 +8,9 @@ use albion_rust_capture::{
 };
 use albion_rust_core::config::Config;
 use albion_rust_core::{ReadApiHost, ServerId, UploadHost, logging, paths};
+use albion_rust_market::{
+    BoardQuery, DEFAULT_CITIES, PriceSource, TaxConfig, analyze, build_board, format_share,
+};
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tracing::warn;
@@ -116,6 +119,48 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Find the best city to buy/sell an item across royal cities (AODP + local).
+    Best {
+        /// Item unique name, e.g. `T4_SOUL`.
+        #[arg(long)]
+        item: String,
+        /// Quality level 1-5.
+        #[arg(long, default_value_t = 1)]
+        quality: i64,
+        /// Enchantment level 0-4 (AODP `@N` suffix).
+        #[arg(long, default_value_t = 0)]
+        enchant: i64,
+        /// Server (west/east/europe); defaults to the config.
+        #[arg(long)]
+        server: Option<String>,
+        /// Comma-separated city names (defaults to the royal cities + Brecilien).
+        #[arg(long)]
+        cities: Option<String>,
+        /// Price source: `auto` (AODP + local), `aodp`, or `local`.
+        #[arg(long, default_value = "auto")]
+        source: String,
+        /// Assume premium (4% sales tax); omit for free-to-play (8%).
+        #[arg(long)]
+        premium: bool,
+        /// Override the AODP read API base URL (e.g. a mock server).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Seconds before cached AODP data is refetched.
+        #[arg(long, default_value_t = 600)]
+        max_age: u64,
+        /// Skip the cache read (fresh data is still written back).
+        #[arg(long)]
+        no_cache: bool,
+        /// AODP request timeout in seconds.
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+        /// SQLite database path (defaults to the app data directory).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Emit JSON instead of the group-chat text block.
+        #[arg(long)]
+        json: bool,
+    },
     /// Decode a pcap, enqueue market orders, and upload them to AODP ingest.
     Upload {
         pcap: PathBuf,
@@ -208,6 +253,38 @@ fn main() -> anyhow::Result<()> {
         Command::Histories { item, db, json } => run_histories(item, db.as_deref(), json)?,
         Command::Gold { db, json } => run_gold(db.as_deref(), json)?,
         Command::Status { db, json } => run_status(&config, db.as_deref(), json)?,
+        Command::Best {
+            item,
+            quality,
+            enchant,
+            server,
+            cities,
+            source,
+            premium,
+            endpoint,
+            max_age,
+            no_cache,
+            timeout,
+            db,
+            json,
+        } => run_best(
+            &config,
+            BestOptions {
+                item,
+                quality,
+                enchant,
+                server,
+                cities,
+                source,
+                premium,
+                endpoint,
+                max_age,
+                no_cache,
+                timeout,
+                db,
+                json,
+            },
+        )?,
         Command::Upload {
             pcap,
             endpoint,
@@ -800,6 +877,122 @@ fn run_status(config: &Config, db: Option<&Path>, json: bool) -> anyhow::Result<
     Ok(())
 }
 
+struct BestOptions {
+    item: String,
+    quality: i64,
+    enchant: i64,
+    server: Option<String>,
+    cities: Option<String>,
+    source: String,
+    premium: bool,
+    endpoint: Option<String>,
+    max_age: u64,
+    no_cache: bool,
+    timeout: u64,
+    db: Option<PathBuf>,
+    json: bool,
+}
+
+fn run_best(config: &Config, opts: BestOptions) -> anyhow::Result<()> {
+    let server_id = match opts.server.as_deref() {
+        Some(raw) => ServerId::parse_key(raw).with_context(|| format!("unknown server {raw:?}"))?,
+        None => config.server,
+    };
+    let source = match opts.source.as_str() {
+        "auto" => PriceSource::Auto,
+        "aodp" => PriceSource::Aodp,
+        "local" => PriceSource::Local,
+        other => anyhow::bail!("unknown --source {other:?} (use auto|aodp|local)"),
+    };
+    let cities: Vec<String> = match opts.cities.as_deref() {
+        Some(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect(),
+        None => DEFAULT_CITIES
+            .iter()
+            .map(|city| (*city).to_string())
+            .collect(),
+    };
+
+    let db_path = match opts.db.as_deref() {
+        Some(path) => path.to_path_buf(),
+        None => paths::default_db_path().context("determine database path")?,
+    };
+    let now = albion_rust_core::clock::unix_millis(std::time::SystemTime::now());
+    let tax = if opts.premium {
+        TaxConfig::premium()
+    } else {
+        TaxConfig::free_to_play()
+    };
+
+    let query = BoardQuery {
+        server: server_id,
+        item_type_id: opts.item.clone(),
+        quality_level: opts.quality,
+        enchantment_level: opts.enchant,
+        cities,
+        source,
+        endpoint: opts.endpoint.clone(),
+        max_age: Duration::from_secs(opts.max_age),
+        no_cache: opts.no_cache,
+        timeout: Duration::from_secs(opts.timeout.max(1)),
+    };
+    let built = build_board(&db_path, &query, now).context("build price board")?;
+    let board = built.board;
+    let warning = built.warning;
+
+    if let Some(note) = warning.as_deref() {
+        eprintln!("warning: {note}");
+    }
+
+    if opts.json {
+        let rec = analyze(&board, tax);
+        let city_point = |city: &albion_rust_market::CityPrice| serde_json::json!({ "city": city.city, "price": city.price, "at": city.at });
+        let payload = serde_json::json!({
+            "item_type_id": board.item_type_id,
+            "quality_level": board.quality_level,
+            "enchantment_level": board.enchantment_level,
+            "server": server_id.key(),
+            "source": board.source.as_str(),
+            "generated_at": board.generated_at,
+            "aodp_warning": warning,
+            "buy_order": rec.buy_order.as_ref().map(city_point),
+            "buy_order_suggested": rec.buy_order_suggested,
+            "instant_buy": rec.instant_buy.as_ref().map(city_point),
+            "sell": rec.sell.as_ref().map(city_point),
+            "spread": rec.spread,
+            "flip": rec.flip.as_ref().map(|flip| serde_json::json!({
+                "buy_city": flip.buy_city,
+                "buy_price": flip.buy_price,
+                "sell_city": flip.sell_city,
+                "sell_price": flip.sell_price,
+                "gross": flip.gross,
+                "fees": flip.fees,
+                "net": flip.net,
+                "margin_pct": flip.margin_pct,
+            })),
+            "cities": board.quotes.iter().map(|entry| serde_json::json!({
+                "city": entry.city,
+                "sell": entry.quote.cheapest_ask,
+                "sell_at": entry.quote.cheapest_ask_at,
+                "buy": entry.quote.best_bid,
+                "buy_at": entry.quote.best_bid_at,
+            })).collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).context("encode best json")?
+        );
+        return Ok(());
+    }
+
+    print!("{}", format_share(&board, tax, now));
+    Ok(())
+}
+
 #[derive(serde::Serialize)]
 struct UploadJson {
     file: String,
@@ -1045,6 +1238,8 @@ fn self_check() {
     albion_rust_albion::self_check();
     albion_rust_store::self_check();
     albion_rust_upload::self_check();
+    albion_rust_aodp::self_check();
+    albion_rust_market::self_check();
     #[cfg(feature = "ui")]
     albion_rust_ui::self_check();
     println!("ok");

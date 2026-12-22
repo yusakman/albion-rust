@@ -22,7 +22,8 @@ real capture.
 - The AODP ingest path (proof-of-work + `/pow/{topic}` POST) is implemented and
   was validated against AODP once. It is **disabled by default** — see
   [Uploads](#uploads-are-off-by-default).
-- Not yet started: the AODP read API (history/charts/analytics).
+- Not yet started: the AODP read API (history/charts/analytics) beyond the
+  current-prices endpoint used by the `best` command.
 - A local-first **desktop view** (egui/eframe) is available behind the `ui`
   feature and reads only the local store — see [Desktop view](#desktop-view).
 
@@ -104,6 +105,7 @@ albion-rust orders --item T4_BAG        # read locally observed market orders
 albion-rust histories --item 2006       # read locally observed price history
 albion-rust gold                        # read locally observed gold prices
 albion-rust status                      # session / store / upload-queue summary
+albion-rust best --item T4_SOUL         # cheapest city to buy/sell across royal cities
 albion-rust servers                     # resolved endpoints for each server
 albion-rust config                      # print the effective configuration
 albion-rust path                        # print the default config path
@@ -182,6 +184,43 @@ location, valid market), local store counts, upload-queue counters, and the
 latest gold price. The `ui` feature is opt-in so the default
 `cargo test --workspace` stays light; the shell lives in the `albion-rust-ui`
 crate.
+
+## Best price across cities
+
+Finds where to place a buy order, where to buy instantly, and where to sell an
+item across the royal cities, merging the **AODP read API** (`/api/v2/stats/prices`,
+all cities in one call) with your **local captures** (the newer value per side
+wins). Useful on servers where AODP coverage is thin:
+
+```sh
+albion-rust best --item T4_SOUL --premium
+albion-rust best --item T4_BAG --enchant 1 --server east --json
+albion-rust best --item T4_SOUL --source local      # local captures only
+albion-rust best --item T4_SOUL --cities Thetford,Martlock
+```
+
+It prints a plain-text block you can paste into chat:
+
+```
+T4_SOUL Q1 · east
+
+Buy order low = Brecilien 66 (place 67)
+Buy now       = Brecilien 67
+Sell here     = Bridgewatch 114
+Best flip     = buy Brecilien 67 → sell Bridgewatch 114 (net +40, 59.7%)
+Raw spread    = 47
+
+City | Sell | Buy | Updated
+Brecilien | 67 | 66 | 2h
+...
+```
+
+`--premium` uses 4% sales tax (omit it for free-to-play's 8%); both include the
+2.5% setup fee. **Verify the tax rates against the current game build.** Default
+cities are the five royal cities plus Brecilien; the UI `Best price` tab offers
+the same with a **Copy for chat** button. AODP responses are cached in the store
+(`--max-age` seconds, `--no-cache` to bypass) and echoed with a warning if the
+read API is unreachable (falls back to local data).
 
 ## Live capture on Windows
 

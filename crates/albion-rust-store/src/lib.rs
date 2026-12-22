@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -58,6 +58,20 @@ pub struct StoredGold {
     pub timestamp: i64,
     pub price: i64,
     pub observed_at: i64,
+}
+
+/// A cached AODP `/stats/prices` row (prices in **silver**).
+#[derive(Debug, Clone, Serialize)]
+pub struct AodpPriceRecord {
+    pub server_id: i64,
+    pub item_type_id: String,
+    pub quality_level: i64,
+    pub location_id: String,
+    pub sell_price_min: i64,
+    pub sell_price_min_date: Option<String>,
+    pub buy_price_max: i64,
+    pub buy_price_max_date: Option<String>,
+    pub fetched_at: i64,
 }
 
 /// Local SQLite store.
@@ -154,6 +168,19 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS ix_observed_gold_ts
                 ON observed_gold (server_id, ts DESC);
+
+            CREATE TABLE IF NOT EXISTS aodp_prices (
+                server_id           INTEGER NOT NULL,
+                item_type_id        TEXT    NOT NULL,
+                quality_level       INTEGER NOT NULL,
+                location_id         TEXT    NOT NULL,
+                sell_price_min      INTEGER NOT NULL,
+                sell_price_min_date TEXT,
+                buy_price_max       INTEGER NOT NULL,
+                buy_price_max_date  TEXT,
+                fetched_at          INTEGER NOT NULL,
+                PRIMARY KEY (server_id, item_type_id, quality_level, location_id)
+            );
             "#,
         )?;
         self.conn.execute(
@@ -456,6 +483,110 @@ impl Store {
             .query_row("SELECT COUNT(*) FROM observed_gold", [], |row| row.get(0))
             .unwrap_or(0)
     }
+
+    /// Insert or replace cached AODP price rows, returning the number written.
+    pub fn upsert_aodp_prices(&self, records: &[AodpPriceRecord]) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut written = 0usize;
+        {
+            let mut statement = tx.prepare(
+                "INSERT INTO aodp_prices (
+                    server_id, item_type_id, quality_level, location_id,
+                    sell_price_min, sell_price_min_date, buy_price_max, buy_price_max_date, fetched_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(server_id, item_type_id, quality_level, location_id)
+                DO UPDATE SET sell_price_min = excluded.sell_price_min,
+                              sell_price_min_date = excluded.sell_price_min_date,
+                              buy_price_max = excluded.buy_price_max,
+                              buy_price_max_date = excluded.buy_price_max_date,
+                              fetched_at = excluded.fetched_at",
+            )?;
+            for record in records {
+                written += statement.execute(params![
+                    record.server_id,
+                    record.item_type_id,
+                    record.quality_level,
+                    record.location_id,
+                    record.sell_price_min,
+                    record.sell_price_min_date,
+                    record.buy_price_max,
+                    record.buy_price_max_date,
+                    record.fetched_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Cached AODP price rows for one item identity on one server.
+    pub fn aodp_prices(
+        &self,
+        server_id: i64,
+        item_type_id: &str,
+        quality_level: i64,
+    ) -> Result<Vec<AodpPriceRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT server_id, item_type_id, quality_level, location_id, sell_price_min,
+                    sell_price_min_date, buy_price_max, buy_price_max_date, fetched_at
+             FROM aodp_prices
+             WHERE server_id = ?1 AND item_type_id = ?2 AND quality_level = ?3
+             ORDER BY location_id",
+        )?;
+        let rows = statement.query_map(params![server_id, item_type_id, quality_level], |row| {
+            Ok(AodpPriceRecord {
+                server_id: row.get(0)?,
+                item_type_id: row.get(1)?,
+                quality_level: row.get(2)?,
+                location_id: row.get(3)?,
+                sell_price_min: row.get(4)?,
+                sell_price_min_date: row.get(5)?,
+                buy_price_max: row.get(6)?,
+                buy_price_max_date: row.get(7)?,
+                fetched_at: row.get(8)?,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    /// Latest orders for an exact `(item, quality, enchantment)` identity, one per
+    /// order id, across all locations.
+    pub fn latest_orders_scoped(
+        &self,
+        item_type_id: &str,
+        quality_level: i64,
+        enchantment_level: i64,
+    ) -> Result<Vec<StoredOrder>> {
+        let mut statement = self.conn.prepare(
+            "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
+                    enchantment_level, unit_price_silver, amount, auction_type, expires,
+                    source, observed_at
+             FROM observed_orders o
+             WHERE o.item_type_id = ?1
+               AND o.quality_level = ?2
+               AND o.enchantment_level = ?3
+               AND o.observed_at = (
+                   SELECT MAX(i.observed_at) FROM observed_orders i
+                   WHERE i.order_id = o.order_id
+                     AND i.server_id = o.server_id
+                     AND i.item_type_id = o.item_type_id
+               )
+             ORDER BY o.location_id ASC, o.unit_price_silver ASC",
+        )?;
+        let rows = statement.query_map(
+            params![item_type_id, quality_level, enchantment_level],
+            map_order_row,
+        )?;
+        let mut orders = Vec::new();
+        for row in rows {
+            orders.push(row?);
+        }
+        Ok(orders)
+    }
 }
 
 /// Marker used by `albion-rust-app`'s `self-check`.
@@ -752,5 +883,55 @@ mod tests {
     fn like_pattern_escapes_wildcards() {
         assert_eq!(like_pattern("abc"), "%abc%");
         assert_eq!(like_pattern("a%b_c\\d"), "%a\\%b\\_c\\\\d%");
+    }
+
+    #[test]
+    fn aodp_cache_upserts_and_reads_back() {
+        let store = Store::open_in_memory().expect("open");
+        let record = AodpPriceRecord {
+            server_id: 2,
+            item_type_id: "T4_SOUL".to_string(),
+            quality_level: 1,
+            location_id: "Thetford".to_string(),
+            sell_price_min: 92,
+            sell_price_min_date: Some("2026-12-22T13:40:00".to_string()),
+            buy_price_max: 83,
+            buy_price_max_date: Some("2026-12-22T13:40:00".to_string()),
+            fetched_at: 1000,
+        };
+        assert_eq!(
+            store
+                .upsert_aodp_prices(std::slice::from_ref(&record))
+                .unwrap(),
+            1
+        );
+        // Upsert replaces the same key.
+        let updated = AodpPriceRecord {
+            sell_price_min: 90,
+            fetched_at: 2000,
+            ..record.clone()
+        };
+        store.upsert_aodp_prices(&[updated]).unwrap();
+        let rows = store.aodp_prices(2, "T4_SOUL", 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sell_price_min, 90);
+        assert_eq!(rows[0].fetched_at, 2000);
+        assert!(store.aodp_prices(1, "T4_SOUL", 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn latest_orders_scoped_filters_by_quality_and_enchant() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1000)
+            .unwrap();
+        // The sample defaults to quality 0, enchant 0.
+        assert_eq!(store.latest_orders_scoped("T4_BAG", 0, 0).unwrap().len(), 2);
+        assert!(
+            store
+                .latest_orders_scoped("T4_BAG", 1, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

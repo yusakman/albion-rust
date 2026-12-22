@@ -4,9 +4,14 @@
 //! view never touches the network and never blocks capture.
 
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use albion_rust_core::ServerId;
 use albion_rust_core::clock::unix_millis;
+use albion_rust_market::{
+    Board, BoardQuery, DEFAULT_CITIES, PriceSource, TaxConfig, build_board, format_share,
+};
 use albion_rust_store::{Store, StoredOrder};
 use albion_rust_upload::{Queue, QueueDiagnostics};
 use eframe::egui;
@@ -54,6 +59,58 @@ struct Counts {
     gold: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Live,
+    Best,
+}
+
+type FetchResult = Result<(Board, Option<String>), String>;
+
+#[derive(Debug)]
+struct BestPanel {
+    item: String,
+    quality: i64,
+    enchant: i64,
+    server: ServerId,
+    cities: String,
+    premium: bool,
+    loading: bool,
+    error: Option<String>,
+    warning: Option<String>,
+    board: Option<Board>,
+    share: String,
+    receiver: Option<Receiver<FetchResult>>,
+}
+
+impl BestPanel {
+    fn new() -> Self {
+        Self {
+            item: "T4_SOUL".to_string(),
+            quality: 1,
+            enchant: 0,
+            server: ServerId::Asia,
+            cities: String::new(),
+            premium: true,
+            loading: false,
+            error: None,
+            warning: None,
+            board: None,
+            share: String::new(),
+            receiver: None,
+        }
+    }
+
+    fn tax(&self) -> TaxConfig {
+        if self.premium {
+            TaxConfig::premium()
+        } else {
+            TaxConfig::free_to_play()
+        }
+    }
+}
+
 #[derive(Debug)]
 struct App {
     store: Option<Store>,
@@ -62,6 +119,7 @@ struct App {
     poll_interval: Duration,
     last_poll: Instant,
     dirty: bool,
+    active_tab: Tab,
     item_query: String,
     location_filter: Option<String>,
     orders: Vec<StoredOrder>,
@@ -70,6 +128,7 @@ struct App {
     counts: Counts,
     gold_latest: Option<i64>,
     queue_diag: Option<QueueDiagnostics>,
+    best: BestPanel,
     error: Option<String>,
 }
 
@@ -82,6 +141,7 @@ impl App {
             poll_interval: options.poll_interval,
             last_poll: Instant::now() - options.poll_interval,
             dirty: false,
+            active_tab: Tab::Live,
             item_query: String::new(),
             location_filter: None,
             orders: Vec::new(),
@@ -90,6 +150,7 @@ impl App {
             counts: Counts::default(),
             gold_latest: None,
             queue_diag: None,
+            best: BestPanel::new(),
             error: None,
         };
         app.refresh();
@@ -154,6 +215,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_best_fetch();
         if self.dirty || self.last_poll.elapsed() >= self.poll_interval {
             self.dirty = false;
             self.refresh();
@@ -164,8 +226,14 @@ impl eframe::App for App {
         egui::Panel::left("side")
             .resizable(false)
             .default_size(250.0)
-            .show(ui, |ui| self.side_panel(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.snapshot_table(ui));
+            .show(ui, |ui| match self.active_tab {
+                Tab::Live => self.side_panel(ui),
+                Tab::Best => self.best_form(ui),
+            });
+        egui::CentralPanel::default().show(ui, |ui| match self.active_tab {
+            Tab::Live => self.snapshot_table(ui),
+            Tab::Best => self.best_results(ui),
+        });
     }
 }
 
@@ -173,6 +241,9 @@ impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("Albion Rust");
+            ui.separator();
+            ui.selectable_value(&mut self.active_tab, Tab::Live, "Live");
+            ui.selectable_value(&mut self.active_tab, Tab::Best, "Best price");
             ui.separator();
             ui.label(format!(
                 "server: {}   character: {}   location: {} {}",
@@ -186,7 +257,7 @@ impl App {
                 }
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Refresh").clicked() {
+                if self.active_tab == Tab::Live && ui.button("Refresh").clicked() {
                     self.dirty = true;
                 }
             });
@@ -194,6 +265,150 @@ impl App {
         if let Some(error) = self.error.as_deref() {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
+    }
+
+    fn poll_best_fetch(&mut self) {
+        let Some(receiver) = self.best.receiver.as_ref() else {
+            return;
+        };
+        let Ok(result) = receiver.try_recv() else {
+            return;
+        };
+        self.best.receiver = None;
+        self.best.loading = false;
+        match result {
+            Ok((board, warning)) => {
+                let now = unix_millis(std::time::SystemTime::now());
+                self.best.share = format_share(&board, self.best.tax(), now);
+                self.best.warning = warning;
+                self.best.board = Some(board);
+                self.best.error = None;
+            }
+            Err(error) => self.best.error = Some(error),
+        }
+    }
+
+    fn start_best_fetch(&mut self, ctx: egui::Context) {
+        let raw = self.best.cities.trim();
+        let cities: Vec<String> = if raw.is_empty() {
+            DEFAULT_CITIES
+                .iter()
+                .map(|city| (*city).to_string())
+                .collect()
+        } else {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let query = BoardQuery {
+            server: self.best.server,
+            item_type_id: self.best.item.trim().to_string(),
+            quality_level: self.best.quality,
+            enchantment_level: self.best.enchant,
+            cities,
+            source: PriceSource::Auto,
+            endpoint: None,
+            max_age: Duration::from_secs(600),
+            no_cache: false,
+            timeout: Duration::from_secs(15),
+        };
+        let db_path = self.db_path.clone();
+        let (tx, rx) = channel();
+        self.best.receiver = Some(rx);
+        self.best.loading = true;
+        self.best.error = None;
+        std::thread::spawn(move || {
+            let now = unix_millis(std::time::SystemTime::now());
+            let result = build_board(&db_path, &query, now)
+                .map(|built| (built.board, built.warning))
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn best_form(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Best price");
+        ui.label("Item id (e.g. T4_SOUL)");
+        ui.text_edit_singleline(&mut self.best.item);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Quality");
+            ui.add(egui::DragValue::new(&mut self.best.quality).range(1..=5));
+            ui.label("Enchant");
+            ui.add(egui::DragValue::new(&mut self.best.enchant).range(0..=4));
+        });
+        ui.add_space(4.0);
+        ui.label("Server");
+        egui::ComboBox::from_id_salt("best_server")
+            .selected_text(self.best.server.name())
+            .show_ui(ui, |ui| {
+                for server in ServerId::ALL {
+                    ui.selectable_value(&mut self.best.server, server, server.name());
+                }
+            });
+        ui.add_space(4.0);
+        ui.label("Cities (comma-separated; blank = royals + Brecilien)");
+        ui.text_edit_singleline(&mut self.best.cities);
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.best.premium, "Premium (4% sales tax)");
+        ui.add_space(6.0);
+
+        let can_fetch = !self.best.loading && !self.best.item.trim().is_empty();
+        let label = if self.best.loading {
+            "Fetching..."
+        } else {
+            "Fetch"
+        };
+        if ui
+            .add_enabled(can_fetch, egui::Button::new(label))
+            .clicked()
+        {
+            self.start_best_fetch(ui.ctx().clone());
+        }
+        if !self.best.share.is_empty() && ui.button("Copy for chat").clicked() {
+            ui.ctx().copy_text(self.best.share.clone());
+        }
+
+        if let Some(error) = self.best.error.as_deref() {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+        if let Some(warning) = self.best.warning.as_deref() {
+            ui.colored_label(egui::Color32::from_rgb(0xE0, 0xC0, 0x40), warning);
+        }
+        ui.label(egui::RichText::new("reads AODP + local store; never touches capture").weak());
+    }
+
+    fn best_results(&mut self, ui: &mut egui::Ui) {
+        if self.best.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("fetching from AODP + local store...");
+            });
+        }
+        if self.best.board.is_none() {
+            if !self.best.loading {
+                ui.label("no data yet; set an item and press Fetch");
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Best price").strong());
+            if !self.best.share.is_empty() && ui.button("Copy for chat").clicked() {
+                ui.ctx().copy_text(self.best.share.clone());
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&self.best.share).monospace())
+                        .selectable(true),
+                );
+            });
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {

@@ -17,6 +17,7 @@ workspace = true
 ui = [
     "dep:eframe",
     "dep:albion-rust-albion",
+    "dep:albion-rust-market",
     "dep:albion-rust-store",
     "dep:albion-rust-upload",
 ]
@@ -24,6 +25,7 @@ ui = [
 [dependencies]
 albion-rust-albion = { path = "../albion-rust-albion", optional = true }
 albion-rust-core = { path = "../albion-rust-core" }
+albion-rust-market = { path = "../albion-rust-market", optional = true }
 albion-rust-store = { path = "../albion-rust-store", optional = true }
 albion-rust-upload = { path = "../albion-rust-upload", optional = true }
 eframe = { workspace = true, optional = true }

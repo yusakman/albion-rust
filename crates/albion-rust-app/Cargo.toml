@@ -22,8 +22,10 @@ ui = ["dep:albion-rust-ui", "albion-rust-ui/ui"]
 
 [dependencies]
 albion-rust-albion = { path = "../albion-rust-albion" }
+albion-rust-aodp = { path = "../albion-rust-aodp" }
 albion-rust-capture = { path = "../albion-rust-capture" }
 albion-rust-core = { path = "../albion-rust-core" }
+albion-rust-market = { path = "../albion-rust-market" }
 albion-rust-photon = { path = "../albion-rust-photon" }
 albion-rust-store = { path = "../albion-rust-store" }
 albion-rust-ui = { path = "../albion-rust-ui", optional = true }
