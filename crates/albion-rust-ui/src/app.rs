@@ -4,6 +4,8 @@
 //! view never touches the network and never blocks capture.
 
 use std::path::PathBuf;
+#[cfg(feature = "live")]
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -17,7 +19,7 @@ use albion_rust_upload::{Queue, QueueDiagnostics};
 use eframe::egui;
 
 #[cfg(feature = "live")]
-use crate::capture::CaptureController;
+use crate::capture::{CaptureController, CapturedItem};
 
 /// Maximum rows fetched per poll.
 const SNAPSHOT_LIMIT: i64 = 1000;
@@ -47,7 +49,7 @@ pub fn run(options: UiOptions) -> eframe::Result {
     eframe::run_native(
         "Albion Rust",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(App::new(options)))),
+        Box::new(move |cc| Ok(Box::new(App::new(options, cc.egui_ctx.clone())))),
     )
 }
 
@@ -89,6 +91,10 @@ struct BestPanel {
     board: Option<Board>,
     share: String,
     receiver: Option<Receiver<FetchResult>>,
+    live: bool,
+    needs_refresh: bool,
+    signature: String,
+    last_auto: Option<Instant>,
 }
 
 impl BestPanel {
@@ -106,6 +112,10 @@ impl BestPanel {
             board: None,
             share: String::new(),
             receiver: None,
+            live: true,
+            needs_refresh: true,
+            signature: String::new(),
+            last_auto: None,
         }
     }
 
@@ -137,12 +147,21 @@ struct App {
     queue_diag: Option<QueueDiagnostics>,
     best: BestPanel,
     error: Option<String>,
+    /// Operator-pinned market location used when a live session has not yet
+    /// seen a `Join`/cluster change (e.g. capture started mid-game).
+    #[cfg(feature = "live")]
+    location_override: String,
+    ctx: egui::Context,
+    #[cfg(feature = "live")]
+    generation: u64,
+    #[cfg(feature = "live")]
+    live_item: Option<CapturedItem>,
     #[cfg(feature = "live")]
     capture: CaptureController,
 }
 
 impl App {
-    fn new(options: UiOptions) -> Self {
+    fn new(options: UiOptions, ctx: egui::Context) -> Self {
         #[cfg(feature = "live")]
         let capture =
             CaptureController::new(options.device, options.filter, options.db_path.clone());
@@ -165,9 +184,29 @@ impl App {
             best: BestPanel::new(),
             error: None,
             #[cfg(feature = "live")]
+            location_override: String::new(),
+            ctx,
+            #[cfg(feature = "live")]
+            generation: 0,
+            #[cfg(feature = "live")]
+            live_item: None,
+            #[cfg(feature = "live")]
             capture,
         };
+        #[cfg(feature = "live")]
+        {
+            let ctx = app.ctx.clone();
+            app.capture
+                .set_waker(Arc::new(move || ctx.request_repaint()));
+        }
         app.refresh();
+        #[cfg(feature = "live")]
+        if app.location_override.is_empty() {
+            if let Some(location) = app.session.location.clone() {
+                app.location_override = location.clone();
+                app.capture.set_location_override(Some(location));
+            }
+        }
         app
     }
 
@@ -225,13 +264,57 @@ impl App {
             self.queue_diag = queue.diagnostics().ok();
         }
     }
+
+    /// Auto-refresh the Best-price board when live mode is on and either the
+    /// query changed or fresh local data arrived. Debounced, and the AODP leg
+    /// reuses its cache, so this does not hammer the network.
+    fn maybe_auto_best(&mut self) {
+        if !self.best.live || self.best.loading || self.best.receiver.is_some() {
+            return;
+        }
+        let signature = format!(
+            "{}|{}|{}|{}|{}",
+            self.best.item.trim(),
+            self.best.quality,
+            self.best.enchant,
+            self.best.server.numeric(),
+            self.best.cities.trim(),
+        );
+        if signature != self.best.signature {
+            self.best.signature = signature;
+            self.best.needs_refresh = true;
+        }
+        if !self.best.needs_refresh || self.best.item.trim().is_empty() {
+            return;
+        }
+        if self
+            .best
+            .last_auto
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(1500))
+        {
+            return;
+        }
+        self.best.needs_refresh = false;
+        self.best.last_auto = Some(Instant::now());
+        self.start_best_fetch(self.ctx.clone());
+    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_best_fetch();
         #[cfg(feature = "live")]
-        self.capture.tick();
+        {
+            self.capture.tick();
+            let generation = self.capture.status().generation();
+            if generation != self.generation {
+                self.generation = generation;
+                self.dirty = true;
+                self.best.needs_refresh = true;
+                self.live_item = self.capture.status().last_item();
+            }
+        }
+        self.maybe_auto_best();
         if self.dirty || self.last_poll.elapsed() >= self.poll_interval {
             self.dirty = false;
             self.refresh();
@@ -239,6 +322,7 @@ impl eframe::App for App {
         ui.ctx().request_repaint_after(self.poll_interval);
 
         egui::Panel::top("header").show(ui, |ui| self.header(ui));
+        egui::Panel::top("capture_bar").show(ui, |ui| self.capture_bar(ui));
         egui::Panel::left("side")
             .resizable(false)
             .default_size(250.0)
@@ -276,8 +360,6 @@ impl App {
                 if self.active_tab == Tab::Live && ui.button("Refresh").clicked() {
                     self.dirty = true;
                 }
-                #[cfg(feature = "live")]
-                self.capture_controls(ui);
             });
         });
         if let Some(error) = self.error.as_deref() {
@@ -285,26 +367,105 @@ impl App {
         }
     }
 
-    #[cfg(feature = "live")]
-    fn capture_controls(&mut self, ui: &mut egui::Ui) {
-        if self.capture.is_running() {
-            if ui.button("Stop capture").clicked() {
-                self.capture.stop();
+    /// Prominent, always-visible capture control bar under the header.
+    fn capture_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Live capture").strong());
+            ui.separator();
+            #[cfg(feature = "live")]
+            {
+                let running = self.capture.is_running();
+                let (text, fill) = if running {
+                    (
+                        "Stop capture",
+                        egui::Color32::from_rgb(0xB0, 0x3A, 0x3A),
+                    )
+                } else {
+                    (
+                        "Start capture",
+                        egui::Color32::from_rgb(0x35, 0x7A, 0x35),
+                    )
+                };
+                let button = egui::Button::new(
+                    egui::RichText::new(text).size(16.0).color(egui::Color32::WHITE),
+                )
+                .fill(fill)
+                .min_size(egui::vec2(170.0, 32.0));
+                if ui.add(button).clicked() {
+                    if running {
+                        self.capture.stop();
+                    } else {
+                        let override_location = (!self.location_override.trim().is_empty())
+                            .then(|| self.location_override.trim().to_string());
+                        self.capture.set_location_override(override_location);
+                        self.capture.start();
+                    }
+                }
+
+                let status = self.capture.status();
+                let device = self.capture.device();
+                let device = if device.is_empty() { "(auto)" } else { device };
+                let datagrams = status.datagrams();
+                let observations = status.observations();
+                if running {
+                    let now = unix_millis(std::time::SystemTime::now());
+                    let (state, color) = match status.last_datagram_ms() {
+                        Some(last) => {
+                            let secs = (now - last).max(0) / 1000;
+                            if secs < 5 {
+                                (format!("LIVE · last packet {secs}s ago"), egui::Color32::LIGHT_GREEN)
+                            } else {
+                                (format!("waiting · last packet {}", short_age(secs)), waiting_color())
+                            }
+                        }
+                        None => (
+                            "waiting for traffic on UDP 5056 — open a market in Albion".to_string(),
+                            waiting_color(),
+                        ),
+                    };
+                    ui.colored_label(
+                        color,
+                        format!(
+                            "{state}  ·  {device}  ·  packets {datagrams}  ·  frames {}  ·  failed {}  ·  encrypted {}  ·  market updates {observations}",
+                            status.frames(),
+                            status.failed(),
+                            status.encrypted_frames()
+                        ),
+                    );
+                    if datagrams > 0 && observations == 0 {
+                        let hint = if self.session.valid_location {
+                            "packets seen but no market data decoded yet — open a market or price history in Albion"
+                        } else {
+                            "packets seen but the session location is unknown — type your city id (e.g. 4002) in Location override below (it applies immediately), or zone into a city once so the cluster change is seen"
+                        };
+                        ui.colored_label(waiting_color(), hint);
+                    } else if observations > 0 {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_GREEN,
+                            "working: market data is being captured and stored",
+                        );
+                    }
+                } else {
+                    ui.colored_label(
+                        egui::Color32::GRAY,
+                        format!("idle on {device} — press Start capture with Albion running"),
+                    );
+                }
             }
-        } else if ui.button("Start capture").clicked() {
-            self.capture.start();
+            #[cfg(not(feature = "live"))]
+            {
+                ui.colored_label(
+                    egui::Color32::from_rgb(0xE0, 0xC0, 0x40),
+                    "capture not built — rebuild with --features desktop",
+                );
+            }
+        });
+        #[cfg(feature = "live")]
+        if let Some(error) = self.capture.last_error() {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
-        let status = self.capture.status();
-        let label = if self.capture.is_running() {
-            format!(
-                "capturing  ·  datagrams {}  ·  obs {}",
-                status.datagrams(),
-                status.observations()
-            )
-        } else {
-            "capture idle".to_string()
-        };
-        ui.label(label);
+        ui.add_space(4.0);
     }
 
     fn poll_best_fetch(&mut self) {
@@ -359,6 +520,7 @@ impl App {
         self.best.receiver = Some(rx);
         self.best.loading = true;
         self.best.error = None;
+        self.best.last_auto = Some(Instant::now());
         std::thread::spawn(move || {
             let now = unix_millis(std::time::SystemTime::now());
             let result = build_board(&db_path, &query, now)
@@ -394,6 +556,24 @@ impl App {
         ui.text_edit_singleline(&mut self.best.cities);
         ui.add_space(4.0);
         ui.checkbox(&mut self.best.premium, "Premium (4% sales tax)");
+        ui.add_space(4.0);
+        if ui
+            .checkbox(&mut self.best.live, "Live (auto-refresh from capture)")
+            .changed()
+            && self.best.live
+        {
+            self.best.needs_refresh = true;
+        }
+        #[cfg(feature = "live")]
+        if let Some(item) = self.live_item.clone() {
+            if item.item_type_id != self.best.item.trim() {
+                let label = format!("Use captured: {}", item.item_type_id);
+                if ui.button(label).clicked() {
+                    self.best.item = item.item_type_id;
+                    self.best.needs_refresh = true;
+                }
+            }
+        }
         ui.add_space(6.0);
 
         let can_fetch = !self.best.loading && !self.best.item.trim().is_empty();
@@ -418,7 +598,12 @@ impl App {
         if let Some(warning) = self.best.warning.as_deref() {
             ui.colored_label(egui::Color32::from_rgb(0xE0, 0xC0, 0x40), warning);
         }
-        ui.label(egui::RichText::new("reads AODP + local store; never touches capture").weak());
+        ui.label(
+            egui::RichText::new(
+                "reads AODP + local store; live mode re-reads local captures as they arrive",
+            )
+            .weak(),
+        );
     }
 
     fn best_results(&mut self, ui: &mut egui::Ui) {
@@ -527,7 +712,28 @@ impl App {
             let status = self.capture.status();
             ui.label(format!("datagrams: {}", status.datagrams()));
             ui.label(format!("frames: {}", status.frames()));
+            ui.label(format!("failed: {}", status.failed()));
+            ui.label(format!("encrypted: {}", status.encrypted_frames()));
             ui.label(format!("observations: {}", status.observations()));
+            ui.add_space(4.0);
+            ui.label("Location override");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.location_override)
+                        .hint_text("e.g. 4002 (Fort Sterling)"),
+                )
+                .changed()
+            {
+                let value = self.location_override.trim().to_string();
+                self.capture
+                    .set_location_override((!value.is_empty()).then_some(value));
+            }
+            ui.label(
+                egui::RichText::new(
+                    "pins the market city for live capture; applies immediately (no need to restart) and is remembered",
+                )
+                .weak(),
+            );
             if let Some(error) = self.capture.last_error() {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
@@ -601,10 +807,9 @@ fn format_silver(raw: i64) -> String {
     }
 }
 
-/// Human-readable age plus a freshness color for an `observed_at` timestamp.
-fn age_label(observed_at: i64, now: i64) -> (String, egui::Color32) {
-    let seconds = (now - observed_at).max(0) / 1000;
-    let text = if seconds < 60 {
+/// Compact duration for an already-elapsed number of seconds (`5s`, `2m`, `3h`, `4d`).
+fn short_age(seconds: i64) -> String {
+    if seconds < 60 {
         format!("{seconds}s")
     } else if seconds < 3600 {
         format!("{}m", seconds / 60)
@@ -612,11 +817,22 @@ fn age_label(observed_at: i64, now: i64) -> (String, egui::Color32) {
         format!("{}h", seconds / 3600)
     } else {
         format!("{}d", seconds / 86_400)
-    };
+    }
+}
+
+/// Amber used for "running but no data yet" states.
+fn waiting_color() -> egui::Color32 {
+    egui::Color32::from_rgb(0xE0, 0xC0, 0x40)
+}
+
+/// Human-readable age plus a freshness color for an `observed_at` timestamp.
+fn age_label(observed_at: i64, now: i64) -> (String, egui::Color32) {
+    let seconds = (now - observed_at).max(0) / 1000;
+    let text = short_age(seconds);
     let color = if seconds < 60 {
         egui::Color32::LIGHT_GREEN
     } else if seconds < 3600 {
-        egui::Color32::from_rgb(0xE0, 0xC0, 0x40)
+        waiting_color()
     } else {
         egui::Color32::GRAY
     };

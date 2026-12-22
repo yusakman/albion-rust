@@ -44,6 +44,40 @@ cargo build -p albion-rust-app --features ui
 cargo build -p albion-rust-app --features desktop
 ```
 
+## Desktop launcher (`/Desktop`)
+
+The `/Desktop` shortcut launches the **release** desktop binary directly:
+
+```
+target\release\albion-rust.exe ui        (working dir: repo root)
+```
+
+It runs the pre-built `.exe` (it does **not** invoke cargo), so it is only as
+fresh as the last release build. **Every fix/update must end by refreshing it**,
+or the shortcut silently runs stale code:
+
+```sh
+cargo build --release -p albion-rust-app --features desktop
+```
+
+Run this once after any change that touches a crate reachable from the desktop
+build, and do not consider the task done until the release binary has been
+rebuilt. (Debug builds via `cargo run --features desktop` do not update
+`/Desktop`.)
+
+### Live capture needs a session location
+
+City market orders ship `LocationId:null` and are attributed to the **session
+location**, learned from `opJoin` (`2`), `opGetGameServerByCluster` (`17`) and
+`opChangeCluster` (`41`, the zone-change op whose response `param 0` is the new
+city id). A capture **started mid-session** (already logged in, standing in a
+city) may see none of these, so every city order is dropped
+(`dropping market orders: no order resolved to a location`) and the UI shows
+`packets N · market updates 0`. This is expected behavior, not a decode bug.
+Remedy: type the city id into the app's **Location override** (e.g. `4002` = Fort
+Sterling) — it applies immediately and is persisted — or zone into the city once.
+See README "Packets arrive but no rows" and `docs/TEST_PLAN_M6.md` §9 Issue #4.
+
 ## Live capture (Windows)
 
 Live capture is behind the `live` cargo feature and links `wpcap.lib` from the

@@ -229,6 +229,12 @@ impl Store {
     }
 
     /// Persist the current session identity for `albion-rust status`.
+    ///
+    /// Empty (unknown) values are skipped so a capture that starts mid-session
+    /// (before any `Join`/cluster change teaches the location) does not wipe a
+    /// previously learned session. The decoder seeds itself from these keys,
+    /// which is what lets a live capture attribute market orders without a
+    /// fresh `Join`.
     pub fn set_session_meta(
         &self,
         server: Option<albion_rust_core::ServerId>,
@@ -238,8 +244,12 @@ impl Store {
         if let Some(server) = server {
             self.set_meta("last_server", server.key())?;
         }
-        self.set_meta("last_character", character)?;
-        self.set_meta("last_location", location)?;
+        if !character.is_empty() {
+            self.set_meta("last_character", character)?;
+        }
+        if !location.is_empty() {
+            self.set_meta("last_location", location)?;
+        }
         Ok(())
     }
 
@@ -821,6 +831,29 @@ mod tests {
         assert_eq!(
             store.get_meta("last_location").unwrap().as_deref(),
             Some("3005")
+        );
+    }
+
+    #[test]
+    fn session_meta_keeps_last_known_location() {
+        let store = Store::open_in_memory().expect("open");
+        store
+            .set_session_meta(Some(albion_rust_core::ServerId::Europe), "Hero", "4002")
+            .unwrap();
+        // A later capture that has not yet learned a location/character must not
+        // wipe the previously stored session.
+        store.set_session_meta(None, "", "").unwrap();
+        assert_eq!(
+            store.get_meta("last_location").unwrap().as_deref(),
+            Some("4002")
+        );
+        assert_eq!(
+            store.get_meta("last_character").unwrap().as_deref(),
+            Some("Hero")
+        );
+        assert_eq!(
+            store.get_meta("last_server").unwrap().as_deref(),
+            Some("europe")
         );
     }
 

@@ -14,7 +14,7 @@ mod capture;
 pub use app::{UiOptions, run};
 
 #[cfg(all(feature = "ui", feature = "live"))]
-pub use capture::{CaptureController, CaptureStatus};
+pub use capture::{CaptureController, CaptureStatus, CapturedItem};
 
 /// Marker used by `albion-rust-app`'s `self-check`.
 pub fn self_check() {

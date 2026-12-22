@@ -9,6 +9,12 @@
 pub const OP_JOIN: u16 = 2;
 /// `opGetGameServerByCluster`: request/response carrying the current zone/location.
 pub const OP_GET_GAME_SERVER_BY_CLUSTER: u16 = 17;
+/// `opChangeCluster`: emitted when the client zones; the response carries the new
+/// location id in `param 0` (e.g. `"4002"` = Fort Sterling). Pinned to the MIT
+/// `ao-data/albiondata-client` `client/operations.go` `OperationType` ordinal
+/// (`opChangeCluster` = 41) and confirmed in the 2026-12-22 capture
+/// (`docs/PROTOCOL.md` §7).
+pub const OP_CHANGE_CLUSTER: u16 = 41;
 /// `opAuctionGetOffers`: market sell offers; response carries the order array.
 pub const OP_AUCTION_GET_OFFERS: u16 = 81;
 /// `opAuctionGetRequests`: market buy requests; response carries the order array.
@@ -83,6 +89,7 @@ pub fn operation_name(code: u16) -> Option<&'static str> {
     match code {
         OP_JOIN => Some("Join"),
         OP_GET_GAME_SERVER_BY_CLUSTER => Some("GetGameServerByCluster"),
+        OP_CHANGE_CLUSTER => Some("ChangeCluster"),
         OP_AUCTION_GET_OFFERS => Some("AuctionGetOffers"),
         OP_AUCTION_GET_REQUESTS => Some("AuctionGetRequests"),
         OP_AUCTION_BUY_OFFER => Some("AuctionBuyOffer"),

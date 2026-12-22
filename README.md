@@ -204,6 +204,30 @@ the UI thread; the view keeps polling the same store. Requires the Npcap runtime
 on Windows (SDK only needed to build). When built without `live`, the button is
 absent and the view stays read-only.
 
+### "Packets arrive but no rows" (session location unknown)
+
+City market orders ship `LocationId:null`, so each order is attributed to the
+**session location**. The location is learned from `opJoin` (`2`),
+`opGetGameServerByCluster` (`17`), and `opChangeCluster` (`41`, the zone-change
+operation whose response `param 0` is the new city id). A capture **started
+mid-session** — already logged in and standing in a city — may see none of these,
+so every city order is dropped and the panel shows `packets N · observations 0`
+with the amber hint *"the session location is unknown"*.
+
+Fix it either way:
+
+- **Set the city yourself:** type the location id into **Location override**
+  (e.g. `4002` = Fort Sterling). It now applies **immediately, even while
+  capturing** (no Stop/Start) and is saved to the store, so it is remembered and
+  auto-filled next launch. Common ids: `4002` Fort Sterling, `3005` Caerleon,
+  `3008` Martlock, `2004` Bridgewatch, `1002` Lymhurst, `0007` Thetford.
+- **Zone once:** enter a city while capture is running; `opChangeCluster`/`opJoin`
+  will set the location and rows will start appearing.
+
+This is a known, documented behavior (not a decode fault): the app logs
+`dropping market orders: no order resolved to a location` on each dropped
+snapshot. See `docs/PROTOCOL.md` §7 and `docs/TEST_PLAN_M6.md` §9.
+
 ## Best price across cities
 
 Finds where to place a buy order, where to buy instantly, and where to sell an

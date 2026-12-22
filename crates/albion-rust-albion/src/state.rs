@@ -92,6 +92,24 @@ impl SessionState {
         }
     }
 
+    /// Pre-populate the session from a previously persisted state.
+    ///
+    /// A live capture started mid-session never sees the `Join`/cluster change
+    /// that carries the location, and city market orders ship `LocationId:null`,
+    /// so without this seed every order is dropped as "unknown location". Empty
+    /// fields are ignored so a stale/blank meta cannot clear a known value.
+    pub fn seed(&mut self, server: Option<ServerId>, character: &str, location: &str) {
+        if let Some(server) = server {
+            self.server_id = Some(server);
+        }
+        if !character.is_empty() {
+            self.character_name = character.to_string();
+        }
+        if !location.is_empty() {
+            self.set_location(location);
+        }
+    }
+
     /// Update the session location if `raw` normalizes to a plausible id.
     pub fn set_location(&mut self, raw: &str) {
         let location = normalize_location_id(raw);
@@ -328,6 +346,20 @@ mod tests {
         ];
         let id = format_mixed_endian_uuid(&bytes);
         assert_eq!(id, "76543210-ba98-fedc-0102-030405060708");
+    }
+
+    #[test]
+    fn seed_restores_location_and_ignores_blanks() {
+        let mut state = SessionState::new();
+        state.seed(Some(ServerId::Europe), "Volosinov", "4002");
+        assert_eq!(state.character_name, "Volosinov");
+        assert_eq!(state.location_id, "4002");
+        assert_eq!(state.server_id, Some(ServerId::Europe));
+
+        // Blank fields must not clear what the seed already set.
+        state.seed(None, "", "");
+        assert_eq!(state.character_name, "Volosinov");
+        assert_eq!(state.location_id, "4002");
     }
 
     #[test]

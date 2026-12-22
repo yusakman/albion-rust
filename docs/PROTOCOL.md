@@ -122,11 +122,14 @@ session): 11,268 / 11,298 frames decoded, `failed_frames=30`, 0 encrypted.
   constant Photon code `1`. The **Albion** id is the injected param: **`253`**
   for operations, **`252`** for events. Dispatch keys on those, not on the
   bracketed `[1]`.
-- Operation codes seen: **`82` = market orders** (below); `372` = cluster/
-  location query (`param 0` = `"<location>@<cluster>"`, e.g. `ADCSEASON_12@2026`);
-  `300` = client hardware info; `44` = client log; `515` = journal ids;
-  `81`/`89`/`90`/`95`/`96` = item/id queries and stats; `250` = gold market
-  average info (below).
+- Operation codes seen: **`82` = market orders** (below); **`41` = `opChangeCluster`**
+  (zone change; the response's `param 0` is the new location id, e.g. `"4002"`,
+  `"0000"`, or `"@ISLAND@<uuid>"`) — this is the primary mid-session location
+  signal in addition to `opJoin`; `22` = `opMove` (position only, no location id);
+  `372` = cluster/location query (`param 0` = `"<location>@<cluster>"`, e.g.
+  `ADCSEASON_12@2026`); `300` = client hardware info; `44` = client log; `515` =
+  journal ids; `81`/`89`/`90`/`95`/`96` = item/id queries and stats; `250` = gold
+  market average info (below).
 - **Market orders**: op `82` response `param 0` is `[]string`; each element is a
   JSON order object:
   `{"Id","UnitPriceSilver","DistanceFee","TotalPriceSilver","Amount","Tier","IsFinished","AuctionType":"request"|"offer","HasBuyerFetched","HasSellerFetched","SellerCharacterId","SellerName","BuyerCharacterId","BuyerName","ItemTypeId","ItemGroupTypeId","EnchantmentLevel","QualityLevel","Expires","ReferenceId","LocationId",...}`.

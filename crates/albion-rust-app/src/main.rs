@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "windows")]
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -548,6 +550,9 @@ fn run_dump_packet(
         Some(path) => Some(albion_rust_store::Store::open(path).context("open observations db")?),
         None => None,
     };
+    if let Some(store) = store.as_ref() {
+        seed_dispatcher_from_store(&mut dispatcher, store);
+    }
     let mut decoded_frames = 0u64;
     let mut failed_frames = 0u64;
     let mut encrypted_frames = 0u64;
@@ -1160,6 +1165,27 @@ fn run_ui(config: &Config, db: Option<&Path>, poll_seconds: u64) -> anyhow::Resu
         filter: config.capture.filter.clone(),
     })
     .map_err(|error| anyhow::anyhow!("desktop view failed: {error}"))
+}
+
+/// Seed the decoder with the last persisted session so a capture that lacks a
+/// `Join`/cluster change (e.g. a dump appended to a live DB) can still attribute
+/// city market orders, which ship `LocationId:null`.
+fn seed_dispatcher_from_store(
+    dispatcher: &mut albion_rust_albion::Dispatcher,
+    store: &albion_rust_store::Store,
+) {
+    let server = store
+        .get_meta("last_server")
+        .ok()
+        .flatten()
+        .and_then(|key| ServerId::parse_key(&key));
+    let character = store.get_meta("last_character").ok().flatten();
+    let location = store.get_meta("last_location").ok().flatten();
+    dispatcher.state_mut().seed(
+        server,
+        character.as_deref().unwrap_or_default(),
+        location.as_deref().unwrap_or_default(),
+    );
 }
 
 fn check_golden(expected_path: &Path, actual: &[String]) -> anyhow::Result<()> {

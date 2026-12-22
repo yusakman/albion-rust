@@ -12,13 +12,23 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use albion_rust_albion::Observation;
 use albion_rust_capture::{
     Attempt, CaptureError, CaptureOptions, Datagram, DeviceMonitor, LiveSource, RestartPolicy,
     StopFlag, list_devices, supervise,
 };
+use albion_rust_core::ServerId;
 use albion_rust_core::clock::unix_millis;
 use albion_rust_store::Store;
 use crossbeam_channel::RecvTimeoutError;
+
+/// The most recent market item decoded since capture started.
+#[derive(Debug, Clone, Default)]
+pub struct CapturedItem {
+    pub item_type_id: String,
+    pub location_id: String,
+    pub observed_at: i64,
+}
 
 /// Live counters shared between the capture threads and the UI thread.
 #[derive(Debug, Default)]
@@ -29,6 +39,9 @@ pub struct CaptureStatus {
     observations: AtomicU64,
     records: AtomicU64,
     failed: AtomicU64,
+    last_datagram_ms: AtomicU64,
+    generation: AtomicU64,
+    last_item: Mutex<Option<CapturedItem>>,
 }
 
 impl CaptureStatus {
@@ -40,9 +53,12 @@ impl CaptureStatus {
             &self.observations,
             &self.records,
             &self.failed,
+            &self.last_datagram_ms,
+            &self.generation,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
+        *self.last_item.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     #[must_use]
@@ -74,20 +90,59 @@ impl CaptureStatus {
     pub fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
     }
+
+    /// Unix millis of the most recent datagram seen since start, or `None`.
+    #[must_use]
+    pub fn last_datagram_ms(&self) -> Option<i64> {
+        let value = self.last_datagram_ms.load(Ordering::Relaxed);
+        (value != 0).then_some(value as i64)
+    }
+
+    /// Monotonic counter bumped each time new rows are written to the store.
+    ///
+    /// The UI compares this to detect fresh local data without polling the
+    /// database on every frame.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    /// The most recent market item decoded since capture started.
+    #[must_use]
+    pub fn last_item(&self) -> Option<CapturedItem> {
+        self.last_item
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// Owns the background capture threads. Start/stop is driven from the UI; the
 /// threads write market observations into the same SQLite store the view reads.
-#[derive(Debug)]
 pub struct CaptureController {
     device: String,
     filter: String,
     db_path: PathBuf,
     status: Arc<CaptureStatus>,
     last_error: Arc<Mutex<Option<String>>>,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Operator-pinned market location, shared with the running consumer so a
+    /// change takes effect immediately (no Stop/Start needed).
+    location_override: Arc<Mutex<Option<String>>>,
     stop: Option<Arc<StopFlag>>,
     producer: Option<JoinHandle<()>>,
     consumer: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for CaptureController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaptureController")
+            .field("device", &self.device)
+            .field("filter", &self.filter)
+            .field("db_path", &self.db_path)
+            .field("running", &self.is_running())
+            .finish_non_exhaustive()
+    }
 }
 
 impl CaptureController {
@@ -99,10 +154,36 @@ impl CaptureController {
             db_path,
             status: Arc::new(CaptureStatus::default()),
             last_error: Arc::new(Mutex::new(None)),
+            waker: None,
+            location_override: Arc::new(Mutex::new(None)),
             stop: None,
             producer: None,
             consumer: None,
         }
+    }
+
+    /// Force the session location used to attribute city market orders.
+    ///
+    /// Live capture started mid-session cannot see the `Join`/cluster change
+    /// that carries the location and city orders ship `LocationId:null`, so this
+    /// lets the operator pin the current city (e.g. Fort Sterling `4002`). The
+    /// value is applied immediately, even while capture is already running, and
+    /// persisted to the store's `last_location` so it survives a restart.
+    pub fn set_location_override(&mut self, location: Option<String>) {
+        let location = location
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        *self
+            .location_override
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = location;
+    }
+
+    /// Register a callback invoked (from the consumer thread) whenever new rows
+    /// are stored, so the UI can repaint immediately. Typically
+    /// `egui::Context::request_repaint`.
+    pub fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.waker = Some(waker);
     }
 
     #[must_use]
@@ -174,8 +255,18 @@ impl CaptureController {
             let db_path = self.db_path.clone();
             let status = Arc::clone(&self.status);
             let last_error = Arc::clone(&self.last_error);
+            let waker = self.waker.clone();
+            let location_override = Arc::clone(&self.location_override);
             std::thread::spawn(move || {
-                consume(rx, stop, db_path, status, last_error);
+                consume(
+                    rx,
+                    stop,
+                    db_path,
+                    status,
+                    last_error,
+                    waker,
+                    location_override,
+                );
             })
         };
 
@@ -213,6 +304,8 @@ fn consume(
     db_path: PathBuf,
     status: Arc<CaptureStatus>,
     last_error: Arc<Mutex<Option<String>>>,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    location_override: Arc<Mutex<Option<String>>>,
 ) {
     let mut parser = albion_rust_photon::PhotonParser::new();
     let mut dispatcher = albion_rust_albion::Dispatcher::new();
@@ -226,12 +319,24 @@ fn consume(
             None
         }
     };
+    seed_session(&mut dispatcher, store.as_ref());
+    let mut applied_override: Option<String> = None;
     let mut last_meta = Instant::now();
 
     loop {
+        apply_location_override(
+            &mut dispatcher,
+            &location_override,
+            &mut applied_override,
+            store.as_ref(),
+        );
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(datagram) => {
                 status.datagrams.fetch_add(1, Ordering::Relaxed);
+                status.last_datagram_ms.store(
+                    unix_millis(SystemTime::now()).max(0) as u64,
+                    Ordering::Relaxed,
+                );
                 let report = match parser.receive_packet(&datagram.payload) {
                     Ok(report) => report,
                     Err(_) => {
@@ -254,7 +359,24 @@ fn consume(
                     if let Some(store) = store.as_mut() {
                         let observed_at = unix_millis(SystemTime::now());
                         if let Ok(stored) = store.insert_observations(&produced, observed_at) {
-                            status.records.fetch_add(stored as u64, Ordering::Relaxed);
+                            if stored > 0 {
+                                status.records.fetch_add(stored as u64, Ordering::Relaxed);
+                                if let Some((item_type_id, location_id)) = market_item(&produced) {
+                                    *status
+                                        .last_item
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner()) =
+                                        Some(CapturedItem {
+                                            item_type_id,
+                                            location_id,
+                                            observed_at,
+                                        });
+                                }
+                                status.generation.fetch_add(1, Ordering::Relaxed);
+                                if let Some(waker) = waker.as_ref() {
+                                    waker();
+                                }
+                            }
                         }
                     }
                 }
@@ -275,9 +397,102 @@ fn consume(
     persist_session(&store, &dispatcher);
 }
 
+/// Seed the dispatcher with the last persisted session. Best-effort: any decoded
+/// `Join`/cluster change later overwrites it.
+fn seed_session(dispatcher: &mut albion_rust_albion::Dispatcher, store: Option<&Store>) {
+    if let Some(store) = store {
+        let server = store
+            .get_meta("last_server")
+            .ok()
+            .flatten()
+            .and_then(|key| ServerId::parse_key(&key));
+        let character = store.get_meta("last_character").ok().flatten();
+        let location = store.get_meta("last_location").ok().flatten();
+        dispatcher.state_mut().seed(
+            server,
+            character.as_deref().unwrap_or_default(),
+            location.as_deref().unwrap_or_default(),
+        );
+    }
+}
+
+/// Apply the operator's location override to the running dispatcher whenever it
+/// changes, and persist it so the next launch restores the pinned city. Decoded
+/// `Join`/cluster changes may still overwrite it afterwards.
+fn apply_location_override(
+    dispatcher: &mut albion_rust_albion::Dispatcher,
+    shared: &Arc<Mutex<Option<String>>>,
+    applied: &mut Option<String>,
+    store: Option<&Store>,
+) {
+    let current = shared
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if current == *applied {
+        return;
+    }
+    if let Some(location) = current.as_deref() {
+        dispatcher.state_mut().seed(None, "", location);
+        if let Some(store) = store {
+            let _ = store.set_meta("last_location", &dispatcher.state().location_id);
+        }
+    }
+    *applied = current;
+}
+
 fn persist_session(store: &Option<Store>, dispatcher: &albion_rust_albion::Dispatcher) {
     if let Some(store) = store.as_ref() {
         let state = dispatcher.state();
         let _ = store.set_session_meta(state.server_id, &state.character_name, &state.location_id);
+    }
+}
+
+/// The first market item name + location found in a batch of observations.
+fn market_item(observations: &[Observation]) -> Option<(String, String)> {
+    observations
+        .iter()
+        .find_map(|observation| match observation {
+            Observation::MarketOrders(snapshot) => snapshot
+                .orders
+                .first()
+                .map(|order| (order.item_type_id.clone(), order.location_id().to_string())),
+            _ => None,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn location_override_applies_live_and_persists() {
+        let store = Store::open_in_memory().expect("open store");
+        let mut dispatcher = albion_rust_albion::Dispatcher::new();
+        let shared = Arc::new(Mutex::new(None));
+        let mut applied = None;
+
+        // No override yet: nothing changes.
+        apply_location_override(&mut dispatcher, &shared, &mut applied, Some(&store));
+        assert_eq!(dispatcher.state().location_id, "");
+
+        // Setting the override pins the city immediately and writes it to meta.
+        *shared.lock().unwrap() = Some("4002".to_string());
+        apply_location_override(&mut dispatcher, &shared, &mut applied, Some(&store));
+        assert_eq!(dispatcher.state().location_id, "4002");
+        assert!(dispatcher.state().is_valid_location());
+        assert_eq!(
+            store.get_meta("last_location").unwrap().as_deref(),
+            Some("4002")
+        );
+
+        // Changing it re-applies without a restart.
+        *shared.lock().unwrap() = Some("3005".to_string());
+        apply_location_override(&mut dispatcher, &shared, &mut applied, Some(&store));
+        assert_eq!(dispatcher.state().location_id, "3005");
+
+        // An unchanged override is a no-op.
+        apply_location_override(&mut dispatcher, &shared, &mut applied, Some(&store));
+        assert_eq!(dispatcher.state().location_id, "3005");
     }
 }

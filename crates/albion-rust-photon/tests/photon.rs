@@ -227,6 +227,20 @@ fn coalesced_packets_are_split_by_identity() {
 }
 
 #[test]
+fn trailing_padding_does_not_discard_first_packet() {
+    let mut packet = build_packet(&[build_command(
+        CMD_SEND_RELIABLE,
+        &build_message(MSG_EVENT, 1, &[0]),
+    )]);
+    // Ethernet frames are padded to a 60-byte minimum; the captured UDP payload
+    // can therefore carry trailing bytes after the Photon packet.
+    packet.extend_from_slice(&[0u8; 6]);
+    let mut parser = PhotonParser::new();
+    let report = parser.receive_packet(&packet).expect("tolerant of padding");
+    assert_eq!(report.messages.len(), 1);
+}
+
+#[test]
 fn debug_formatting_is_bounded() {
     let mut params = BTreeMap::new();
     params.insert(1, Value::ByteArray(vec![0; 40]));

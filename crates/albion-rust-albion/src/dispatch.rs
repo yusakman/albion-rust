@@ -11,10 +11,11 @@ use tracing::debug;
 
 use crate::code::{
     OP_AUCTION_GET_ITEM_AVERAGE_STATS, OP_AUCTION_GET_OFFERS, OP_AUCTION_GET_REQUESTS,
-    OP_CLUSTER_LOCATION, OP_GET_GAME_SERVER_BY_CLUSTER, OP_GOLD_MARKET_GET_AVERAGE_INFO, OP_JOIN,
-    PARAM_EVENT_CODE, PARAM_GOLD_PRICES, PARAM_GOLD_TIMESTAMPS, PARAM_HISTORY_ITEM_AMOUNT,
-    PARAM_HISTORY_SILVER_AMOUNT, PARAM_HISTORY_TIMESTAMP, PARAM_MESSAGE_ID, PARAM_OPERATION_CODE,
-    event_name, is_market_histories_response, is_market_orders_response, operation_name,
+    OP_CHANGE_CLUSTER, OP_CLUSTER_LOCATION, OP_GET_GAME_SERVER_BY_CLUSTER,
+    OP_GOLD_MARKET_GET_AVERAGE_INFO, OP_JOIN, PARAM_EVENT_CODE, PARAM_GOLD_PRICES,
+    PARAM_GOLD_TIMESTAMPS, PARAM_HISTORY_ITEM_AMOUNT, PARAM_HISTORY_SILVER_AMOUNT,
+    PARAM_HISTORY_TIMESTAMP, PARAM_MESSAGE_ID, PARAM_OPERATION_CODE, event_name,
+    is_market_histories_response, is_market_orders_response, operation_name,
 };
 use crate::dedup::{Deduplicator, fnv1a64_hex};
 use crate::model::{
@@ -105,6 +106,10 @@ impl Dispatcher {
                 self.state.apply_get_game_server_by_cluster(params);
                 Vec::new()
             }
+            OP_CHANGE_CLUSTER if !is_request => {
+                self.state.apply_cluster_location(params);
+                Vec::new()
+            }
             OP_CLUSTER_LOCATION => {
                 self.state.apply_cluster_location(params);
                 Vec::new()
@@ -176,10 +181,6 @@ impl Dispatcher {
         source: AuctionSource,
         params: &BTreeMap<u8, Value>,
     ) -> Vec<Observation> {
-        if !self.state.is_valid_location() {
-            debug!("dropping market orders: session location is not valid");
-            return Vec::new();
-        }
         let Some(raw_orders) = params.get(&0).and_then(Value::as_string_array) else {
             return Vec::new();
         };
@@ -193,7 +194,17 @@ impl Dispatcher {
             match serde_json::from_str::<MarketOrder>(element) {
                 Ok(mut order) => {
                     enrich_order(&mut order, source, context.as_ref(), &session_location);
-                    orders.push(order);
+                    // Keep an order only when it resolves to a location: either
+                    // its own (offers at Rest / Smugglers' Den) or the session's.
+                    // This lets offers carrying their own location through even
+                    // when the session location was never learned.
+                    if order
+                        .location_id
+                        .as_deref()
+                        .is_some_and(|value| !value.is_empty())
+                    {
+                        orders.push(order);
+                    }
                 }
                 Err(error) => {
                     debug!(%error, "failed to parse market order JSON");
@@ -201,6 +212,7 @@ impl Dispatcher {
             }
         }
         if orders.is_empty() {
+            debug!("dropping market orders: no order resolved to a location");
             return Vec::new();
         }
 
@@ -515,6 +527,25 @@ mod tests {
     }
 
     #[test]
+    fn change_cluster_response_sets_location() {
+        let mut dispatcher = Dispatcher::new();
+        // opChangeCluster (41) response carries the new location in param 0.
+        let observations = dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("4002".to_string())),
+            ]),
+        ));
+        assert!(observations.is_empty());
+        assert_eq!(dispatcher.state().location_id, "4002");
+        assert!(dispatcher.state().is_valid_location());
+    }
+
+    #[test]
     fn parses_market_orders_and_fills_location() {
         let mut dispatcher = with_state();
         let orders = Value::StringArray(vec![
@@ -640,6 +671,33 @@ mod tests {
             ]),
         ));
         assert!(observations.is_empty());
+    }
+
+    #[test]
+    fn offer_with_own_location_is_kept_without_session_location() {
+        let mut dispatcher = Dispatcher::new();
+        let observations = dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_AUCTION_GET_OFFERS)),
+                ),
+                (
+                    0,
+                    Value::StringArray(vec![
+                        r#"{"Id":1,"ItemTypeId":"T4_SOUL","LocationId":"4002","UnitPriceSilver":990000,"Amount":21,"AuctionType":"offer"}"#
+                            .to_string(),
+                    ]),
+                ),
+            ]),
+        ));
+        assert_eq!(observations.len(), 1);
+        let Observation::MarketOrders(snapshot) = &observations[0] else {
+            panic!("expected market orders");
+        };
+        assert_eq!(snapshot.orders.len(), 1);
+        assert_eq!(snapshot.orders[0].location_id(), "4002");
     }
 
     #[test]

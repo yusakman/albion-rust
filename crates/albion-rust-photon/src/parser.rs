@@ -101,25 +101,24 @@ impl PhotonParser {
             return self.receive_single_packet(payload);
         }
 
-        let mut ranges = Vec::new();
-        ranges.push((0usize, first_len));
+        let mut ranges = vec![(0usize, first_len)];
         let mut offset = first_len;
         while offset < payload.len() {
-            if packet_identity(payload, offset)? != identity {
-                return Err(PhotonError::Truncated {
-                    offset,
-                    needed: PHOTON_HEADER_LENGTH,
-                    available: payload.len().saturating_sub(offset),
-                });
-            }
-            let (length, terminal) = packet_length(payload, offset)?;
-            if length == 0 || offset + length > payload.len() {
-                return Err(PhotonError::Truncated {
-                    offset,
-                    needed: length,
-                    available: payload.len().saturating_sub(offset),
-                });
-            }
+            let (length, terminal) = match (
+                packet_identity(payload, offset),
+                packet_length(payload, offset),
+            ) {
+                (Ok(candidate), Ok((length, terminal)))
+                    if candidate == identity && length != 0 && offset + length <= payload.len() =>
+                {
+                    (length, terminal)
+                }
+                // Trailing bytes that are not another same-identity Photon
+                // packet (Ethernet padding, a partial next packet, FCS) must
+                // not discard the valid first packet — stop splitting and
+                // decode what we have.
+                _ => break,
+            };
             ranges.push((offset, length));
             offset += length;
             if terminal {
