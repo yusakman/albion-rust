@@ -100,10 +100,11 @@ The Go client captures with `gopacket`/`libpcap`; we use the Rust `pcap` crate
 2.5.0. On VBS/HVCI-enabled Windows 11 with Npcap 1.90, opening or reading a
 capture faults with `0xc0000005` (WER faulting module `vertdll.dll`, the VSM
 enclave runtime), regardless of adapter or promiscuous/immediate settings —
-see `AGENTS.md`. Enumeration (`devices`) works. This is a `pcap`-crate <-> Npcap
-FFI issue, not a decoder or handler difference.
+see README "Live capture on Windows". Enumeration (`devices`) works. This is a
+`pcap`-crate <-> Npcap FFI issue, not a decoder or handler difference.
 
-Workaround: capture with the built-in `pktmon` (see `AGENTS.md`) and decode the
+Workaround: capture with the built-in `pktmon` (see README "Live capture on
+Windows") and decode the
 resulting pcapng with `dump-packet`, which needs neither admin nor the `live`
 feature. The live `capture`/`replay` sources stay as-is; revisit when the
 `pcap` crate ships its runtime-loading Windows implementation.

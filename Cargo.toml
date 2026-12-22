@@ -19,7 +19,7 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 authors = ["Albion Rust contributors"]
-repository = "https://github.com/albion-rust/albion-rust"
+repository = "https://github.com/yusakman/albion-rust"
 
 [workspace.dependencies]
 anyhow = "1.0"

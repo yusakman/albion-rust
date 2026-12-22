@@ -1,5 +1,7 @@
 # Albion Rust
 
+[![CI](https://github.com/yusakman/albion-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/yusakman/albion-rust/actions/workflows/ci.yml)
+
 A local-first Albion Online market-data client, written in Rust.
 
 Albion Rust passively observes your **own** game client's network traffic,
@@ -25,7 +27,8 @@ real capture.
 - Not yet started: the AODP read API (history/charts/analytics) beyond the
   current-prices endpoint used by the `best` command.
 - A local-first **desktop view** (egui/eframe) is available behind the `ui`
-  feature and reads only the local store — see [Desktop view](#desktop-view).
+  feature and reads its market data from the local store — see
+  [Desktop view](#desktop-view).
 
 See `docs/PROTOCOL.md` for what has been reverse-engineered and
 `docs/DEVIATIONS.md` for where behavior intentionally differs from the MIT
@@ -48,8 +51,8 @@ progress, `[ ]` not started.
   with dedup and crash recovery; off by default pending an opt-in UI toggle.
 - `[~]` **M5 — Remaining topics + resilience** — histories, gold, bandit events;
   hardening against packet loss and reconnects.
-- `[x]` **M6 — Local-first desktop view** — egui/eframe UI that reads only the
-  local store, plus the self-capturing desktop mode.
+- `[x]` **M6 — Local-first desktop view** — egui/eframe UI that reads its market
+  data from the local store, plus the self-capturing desktop mode.
 - `[~]` **M7 — AODP read API** — current prices and the cross-city `best`
   command/UI tab; history, charts, and analytics still pending.
 - `[ ]` **M8+ — Analytics** — price alerts, watchlists, crafting/refining
@@ -64,6 +67,11 @@ Albion Rust is a **passive observer only**:
 - No memory reads or writes, no code injection, no overlays, no input automation.
 - No modification of game traffic; it only listens on UDP port `5056`.
 - No accounts, no telemetry, no cloud backend of your own.
+
+The only outbound traffic is opt-in or read-only: AODP **uploads** are disabled
+by default (see [Uploads](#uploads-are-off-by-default)), and the read-only AODP
+price API plus public item icon/name endpoints are only used by `best` and the
+desktop view.
 
 ## How it works
 
@@ -226,9 +234,12 @@ planned for later.
 
 ## Desktop view
 
-A local-first **egui/eframe** window that reads **only** the local SQLite store
-and polls it on an interval — it never touches the network and never blocks
-capture. Build once with the `ui` feature (pulls in eframe), then run:
+A local-first **egui/eframe** window that reads the local SQLite store and polls
+it on an interval; it never blocks capture. It makes no telemetry or account
+calls, but it does make read-only HTTPS requests to public endpoints: item icons
+from `render.albiononline.com`, item names from `gameinfo.albiononline.com` (both
+cached on disk), and the AODP read API when the Best-price tab uses its `auto`
+or `aodp` source. Build once with the `ui` feature (pulls in eframe), then run:
 
 ```sh
 cargo run -p albion-rust-app --features ui -- ui
@@ -352,7 +363,7 @@ pktmon etl2pcap .\albion.etl --out .\albion.pcapng
 cargo run -p albion-rust-app -- dump-packet .\albion.pcapng
 ```
 
-`dump-packet` needs no admin rights and no `live` feature. See `AGENTS.md` and
+`dump-packet` needs no admin rights and no `live` feature. See
 `docs/DEVIATIONS.md` for details.
 
 ## Storage
