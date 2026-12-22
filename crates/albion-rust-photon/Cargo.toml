@@ -1,0 +1,15 @@
+[package]
+name = "albion-rust-photon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Photon framing and Protocol18 deserialization for Albion Rust"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

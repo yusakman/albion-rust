@@ -1,0 +1,2 @@
+# synthetic albion-rust golden; regenerate from Go -debug via scripts/go-debug-diff.sh
+OperationResponse: [51] - 0:["order-a" "order-b"] 253:51

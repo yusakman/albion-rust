@@ -1,0 +1,27 @@
+# Rust build output
+/target/
+
+# Local SQLite databases (observations, upload queue, ad-hoc test/soak runs)
+*.db
+*.db-shm
+*.db-wal
+
+# Local packet captures / intermediary files (repo root only; keep tests/fixtures/)
+/*.pcap
+/*.pcapng
+/*.etl
+
+# CLI run outputs
+/dump.json
+/dump.txt
+/upload.json
+
+# Planning and session-handoff docs (kept local, not published)
+/PLAN.md
+/docs/TEST_PLAN.md
+/docs/NEXT_SESSION_*.md
+
+# Editor / OS cruft
+.DS_Store
+Thumbs.db
+*.rs.bk

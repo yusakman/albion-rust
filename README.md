@@ -1,0 +1,210 @@
+# Albion Rust
+
+A local-first Albion Online market-data client, written in Rust.
+
+Albion Rust passively observes your **own** game client's network traffic,
+decodes the Photon/Protocol18 protocol, and stores the resulting market
+observations in a local SQLite database you can query from the CLI. Nothing is
+sent anywhere by default; an optional AODP ingest path exists but is **off by
+default**.
+
+> **Name is provisional.** `albion-rust` is a working name pending a check of
+> crates.io / GitHub availability and game-name trademark considerations.
+
+## Status
+
+Track B (capture → decode → store) is implemented and validated end-to-end on a
+real capture.
+
+- Passive capture (live via Npcap, or offline replay of `pcap`/`pcapng`).
+- Photon + Protocol18 decoder, portable to real captures.
+- Local SQLite store and CLI readers for market orders, price history, and gold.
+- The AODP ingest path (proof-of-work + `/pow/{topic}` POST) is implemented and
+  was validated against AODP once. It is **disabled by default** — see
+  [Uploads](#uploads-are-off-by-default).
+- Not yet started: a desktop UI and the AODP read API (history/charts/analytics).
+
+See `docs/PROTOCOL.md` for what has been reverse-engineered and
+`docs/DEVIATIONS.md` for where behavior intentionally differs from the MIT
+reference client.
+
+## Safety and scope
+
+Albion Rust is a **passive observer only**:
+
+- No memory reads or writes, no code injection, no overlays, no input automation.
+- No modification of game traffic; it only listens on UDP port `5056`.
+- No accounts, no telemetry, no cloud backend of your own.
+
+## How it works
+
+```
+pcap (UDP 5056) ──► capture ──► Photon/Protocol18 decode ──► dispatcher + session state
+                                                                     │
+                                                      typed observations
+                                                          │        │
+                                                          ▼        ▼
+                                              local SQLite store   upload queue (off by default)
+                                                          │        │
+                                                          ▼        ▼
+                                                   CLI queries   AODP ingest (opt-in only)
+```
+
+- Capture blocks on `pcap` and pushes datagrams through a bounded channel;
+  decoding runs single-threaded per stream so ordering is preserved.
+- Observations go to the store on their own thread and to the upload queue via a
+  bounded async queue, so neither DB locks nor upload latency block capture.
+- Tokio is used only for HTTP (and a future UI bridge); capture and decoding stay
+  on plain threads.
+
+## Workspace layout
+
+| Crate | Responsibility |
+|---|---|
+| `albion-rust-core` | Config, paths, errors, clock, shared IDs (`ServerId`), logging |
+| `albion-rust-capture` | Device enumeration, live pcap source, offline replay |
+| `albion-rust-photon` | Photon framing/fragments + Protocol18 deserializer |
+| `albion-rust-albion` | Code tables, dispatch, handlers, session state |
+| `albion-rust-store` | SQLite schema, migrations, queries |
+| `albion-rust-upload` | PoW solver, ingest HTTP client, persistent queue |
+| `albion-rust-app` | The `albion-rust` binary: CLI, config, runtime wiring |
+
+## Requirements
+
+- Rust 1.85+ (edition 2024).
+- Live capture (optional) needs the Npcap runtime on Windows and links
+  `wpcap.lib` from the Npcap SDK (see [Live capture](#live-capture-on-windows)).
+- Offline replay (`replay`, `dump-packet`) needs nothing extra and builds without
+  Npcap.
+
+## Build, test, run
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo run -p albion-rust-app -- --help
+```
+
+The CI script runs the same gate the project uses:
+
+```sh
+./scripts/ci.sh   # fmt --check, clippy -D warnings, test, --help
+```
+
+## CLI
+
+```
+albion-rust devices                     # list capture devices
+albion-rust capture [--seconds N]       # live capture (needs the `live` feature)
+albion-rust replay <file.pcap>          # replay a capture, report counts
+albion-rust dump-packet <file.pcap>     # decode + print Photon/Protocol18 messages
+albion-rust orders --item T4_BAG        # read locally observed market orders
+albion-rust histories --item 2006       # read locally observed price history
+albion-rust gold                        # read locally observed gold prices
+albion-rust status                      # session / store / upload-queue summary
+albion-rust servers                     # resolved endpoints for each server
+albion-rust config                      # print the effective configuration
+albion-rust path                        # print the default config path
+albion-rust upload <file.pcap>          # enqueue (and, if enabled, send) observations
+```
+
+Most read commands accept `--db <path>` (defaults to the app data directory) and
+`--json`. `dump-packet` can also write observations into a DB with `--db`, and
+`--check`/`--canonical` support golden-diff testing.
+
+Live capture is behind the `live` cargo feature:
+
+```sh
+cargo run -p albion-rust-app --features live -- devices
+cargo run -p albion-rust-app --features live -- capture --seconds 30
+```
+
+## Configuration
+
+Config is TOML. The default path (run `albion-rust path`) is
+`%APPDATA%\albion-rust\config.toml` on Windows or
+`~/.config/albion-rust/config.toml` elsewhere. Every field is optional and falls
+back to a default.
+
+```toml
+server = "east"            # west | east | europe
+
+[capture]
+device = ""                # empty = first suitable device
+filter = "udp port 5056"
+
+[upload]
+enabled = false            # OFF by default — see below
+topics = [
+    "marketorders.ingest",
+    "markethistories.ingest",
+    "goldprices.ingest",
+    "banditevent.ingest",
+    "festivities.ingest",
+]
+
+[storage]
+retention_days = 7
+```
+
+The local database defaults to
+`%LOCALAPPDATA%\albion-rust\albion-rust.sqlite` on Windows or
+`~/.local/share/albion-rust/albion-rust.sqlite` elsewhere.
+
+## Uploads are off by default
+
+Uploads to AODP are **disabled** unless you explicitly enable them
+(`upload.enabled = true`, or an explicit `--endpoint` on the `upload` command for
+mock-server testing). This is deliberate: the AODP maintainer has stated they do
+not need new POST clients, so this project is personal-use first. `albion-rust
+upload <pcap>` with defaults enqueues observations into the local queue and
+leaves it undrained — nothing leaves your machine. A UI toggle to opt in is
+planned for later.
+
+## Live capture on Windows
+
+Live capture links `wpcap.lib` from the Npcap **SDK** (the runtime installer and
+the SDK are separate downloads). Point the linker at the SDK:
+
+```powershell
+. .\scripts\setup-npcap-env.ps1                        # auto-detect common locations
+. .\scripts\setup-npcap-env.ps1 -SdkRoot C:\npcap-sdk-1.15
+```
+
+On VBS/HVCI-enabled Windows 11 with Npcap 1.90, reading from `wpcap.dll` can
+fault with `0xc0000005` (an Npcap ↔ `pcap`-crate FFI issue, not app logic). In
+that case, record with the built-in `pktmon` and decode offline:
+
+```powershell
+# Administrator shell
+pktmon filter remove
+pktmon filter add Albion -t UDP -p 5056
+pktmon start --capture --pkt-size 0 --file-name .\albion.etl
+# ... play Albion ...
+pktmon stop
+pktmon etl2pcap .\albion.etl --out .\albion.pcapng
+cargo run -p albion-rust-app -- dump-packet .\albion.pcapng
+```
+
+`dump-packet` needs no admin rights and no `live` feature. See `AGENTS.md` and
+`docs/DEVIATIONS.md` for details.
+
+## Storage
+
+Observations are stored in SQLite (WAL). Tables include market orders, market
+histories, gold prices, session `meta`, and the upload queue/log. Default
+retention is 7 days (configurable). Queries are indexed for per-item/per-location
+lookups.
+
+## Licensing
+
+MIT — see `LICENSE`. Portions of the protocol logic are ported from the
+MIT-licensed `ao-data/albiondata-client`; attribution and the required notice are
+in `THIRD_PARTY_NOTICES.md`. No code or assets are taken from the non-commercial
+AFM projects; they are referenced for behavior only.
+
+## Further docs
+
+- `docs/PROTOCOL.md` — living spec of the capture and Photon/Protocol18 layers.
+- `docs/DEVIATIONS.md` — deliberate differences from the reference client.
+- `AGENTS.md` — contributor/agent conventions and verification commands.

@@ -1,0 +1,1048 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use albion_rust_capture::{
+    Attempt, CaptureError, CaptureOptions, Datagram, DeviceMonitor, LiveSource, OfflineOptions,
+    OfflineSource, RestartPolicy, StopFlag, list_devices, supervise,
+};
+use albion_rust_core::config::Config;
+use albion_rust_core::{ReadApiHost, ServerId, UploadHost, logging, paths};
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use tracing::warn;
+
+#[derive(Debug, Parser)]
+#[command(name = "albion-rust", version, about)]
+struct Cli {
+    #[arg(long, env = "ALBION_RUST_CONFIG", global = true)]
+    config: Option<PathBuf>,
+    #[arg(long, global = true)]
+    verbose: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Print the active configuration (merged with defaults).
+    Config,
+    /// Resolve and print the default config path.
+    Path,
+    /// Show the resolved endpoints for each supported server.
+    Servers,
+    /// List available capture devices.
+    Devices,
+    /// Capture live UDP datagrams on port 5056.
+    Capture {
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long)]
+        count: Option<u64>,
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
+    /// Replay a pcap file and report datagram counts.
+    Replay {
+        pcap: PathBuf,
+        #[arg(long)]
+        count: Option<u64>,
+        #[arg(long)]
+        seconds: Option<u64>,
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    /// Replay a pcap file and dump decoded Photon/Protocol18 messages.
+    DumpPacket {
+        pcap: PathBuf,
+        #[arg(long)]
+        count: Option<u64>,
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Print only canonical message lines (no summary); for golden diffs.
+        #[arg(long)]
+        canonical: bool,
+        /// Compare canonical output against a golden file; exit non-zero on drift.
+        #[arg(long)]
+        check: Option<PathBuf>,
+        /// Write decoded market-order observations into this SQLite database.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Read locally observed market orders for an item.
+    Orders {
+        /// Item type id to query, e.g. `T4_BAG`.
+        #[arg(long)]
+        item: String,
+        /// Restrict to a single location id.
+        #[arg(long)]
+        location: Option<String>,
+        /// SQLite database path (defaults to the app data directory).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read locally observed market price history for an item.
+    Histories {
+        /// Albion item id to query (numeric), e.g. `2006`.
+        #[arg(long)]
+        item: i64,
+        /// SQLite database path (defaults to the app data directory).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read locally observed gold prices.
+    Gold {
+        /// SQLite database path (defaults to the app data directory).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print local session, store, and upload-queue status.
+    Status {
+        /// SQLite database path (defaults to the app data directory).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Emit JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Decode a pcap, enqueue market orders, and upload them to AODP ingest.
+    Upload {
+        pcap: PathBuf,
+        /// Override the ingest base URL (e.g. a mock server).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Server to upload for (west/east/europe); defaults to the config.
+        #[arg(long)]
+        server: Option<String>,
+        /// SQLite database path (defaults to the app data directory).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Only enqueue; do not contact the network.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        count: Option<u64>,
+        /// Write a JSON summary to this path.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    #[command(hide = true)]
+    SelfCheck,
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    logging::init(cli.verbose);
+
+    let config = load_config(cli.config.as_deref())?;
+    match cli.command.unwrap_or(Command::Config) {
+        Command::Config => {
+            print!("{}", config.to_toml().context("encode config")?);
+        }
+        Command::Path => {
+            let path = paths::default_config_path().context("determine config path")?;
+            println!("{}", path.display());
+        }
+        Command::Servers => print_servers(),
+        Command::Devices => print_devices(),
+        Command::Capture {
+            device,
+            filter,
+            count,
+            seconds,
+        } => run_capture(
+            &config,
+            device.as_deref(),
+            filter.as_deref(),
+            count,
+            seconds,
+        )?,
+        Command::Replay {
+            pcap,
+            count,
+            seconds,
+            json,
+        } => run_replay(&pcap, count, seconds, json.as_deref())?,
+        Command::DumpPacket {
+            pcap,
+            count,
+            json,
+            canonical,
+            check,
+            db,
+        } => run_dump_packet(
+            &pcap,
+            count,
+            json.as_deref(),
+            canonical,
+            check.as_deref(),
+            db.as_deref(),
+        )?,
+        Command::Orders {
+            item,
+            location,
+            db,
+            json,
+        } => run_orders(&item, location.as_deref(), db.as_deref(), json)?,
+        Command::Histories { item, db, json } => run_histories(item, db.as_deref(), json)?,
+        Command::Gold { db, json } => run_gold(db.as_deref(), json)?,
+        Command::Status { db, json } => run_status(&config, db.as_deref(), json)?,
+        Command::Upload {
+            pcap,
+            endpoint,
+            server,
+            db,
+            dry_run,
+            count,
+            json,
+        } => run_upload(
+            &config,
+            &pcap,
+            endpoint.as_deref(),
+            server.as_deref(),
+            db.as_deref(),
+            dry_run,
+            count,
+            json.as_deref(),
+        )?,
+        Command::SelfCheck => self_check(),
+    }
+    Ok(())
+}
+
+fn print_servers() {
+    let rows: Vec<_> = ServerId::ALL
+        .map(|server| {
+            (
+                server.name(),
+                server.numeric(),
+                UploadHost(server).base_url(),
+                ReadApiHost(server).base_url(),
+            )
+        })
+        .into_iter()
+        .collect();
+    let json = serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string());
+    println!("{json}");
+}
+
+fn print_devices() {
+    match list_devices() {
+        Ok(devices) => {
+            for device in devices {
+                let loopback = if device.is_loopback {
+                    " [loopback]"
+                } else {
+                    ""
+                };
+                let desc = device.description.as_deref().unwrap_or("");
+                let addrs = if device.addresses.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", device.addresses.join(", "))
+                };
+                println!("{}{}{} {}", device.name, loopback, addrs, desc);
+            }
+        }
+        Err(CaptureError::LiveUnavailable) => {
+            eprintln!(
+                "live capture support is not built (enable the `live` feature and install Npcap/libpcap)"
+            );
+        }
+        Err(e) => eprintln!("device list failed: {e}"),
+    }
+}
+
+fn run_capture(
+    config: &Config,
+    device: Option<&str>,
+    filter: Option<&str>,
+    count: Option<u64>,
+    seconds: Option<u64>,
+) -> anyhow::Result<()> {
+    let device = device
+        .map(str::to_string)
+        .or_else(|| config.capture.device.clone())
+        .unwrap_or_default();
+    let filter = filter.unwrap_or(&config.capture.filter).to_string();
+
+    let source =
+        LiveSource::new(device.clone(), filter.clone()).with_options(CaptureOptions::default());
+    let stop = Arc::new(StopFlag::new());
+    let (tx, rx) = crossbeam_channel::bounded::<Datagram>(4096);
+    let fatal: Arc<Mutex<Option<CaptureError>>> = Arc::new(Mutex::new(None));
+
+    let deadline = seconds.map(|s| Instant::now() + Duration::from_secs(s));
+    let handle = {
+        let source = source.clone();
+        let stop = Arc::clone(&stop);
+        let fatal = Arc::clone(&fatal);
+        std::thread::spawn(move || {
+            let policy = RestartPolicy::default();
+            let mut monitor = DeviceMonitor::new(Some(source.device().to_string()));
+            supervise(
+                &policy,
+                || stop.is_stopped(),
+                |_| {
+                    if let Ok(devices) = list_devices() {
+                        let change = monitor.observe(&devices);
+                        if let Some(hint) = change.hint() {
+                            warn!("{hint}");
+                        }
+                    }
+                    match source.run(&tx, Arc::clone(&stop), count) {
+                        Ok(_) if stop.is_stopped() => Attempt::Done,
+                        Ok(_) => Attempt::Restart,
+                        Err(CaptureError::LiveUnavailable) => {
+                            *fatal.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(CaptureError::LiveUnavailable);
+                            Attempt::Done
+                        }
+                        Err(error) => {
+                            warn!(%error, "live capture ended; scheduling restart");
+                            Attempt::Restart
+                        }
+                    }
+                },
+                std::thread::sleep,
+            )
+        })
+    };
+
+    let mut datagrams = 0u64;
+    let mut payload_bytes = 0u64;
+    loop {
+        let timeout = deadline
+            .map(|d| d.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_millis(100));
+        match rx.recv_timeout(timeout) {
+            Ok(datagram) => {
+                datagrams += 1;
+                payload_bytes += datagram.payload.len() as u64;
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    stop.stop();
+    drop(rx);
+    let stats = handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("capture thread panicked"))?;
+
+    if fatal
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+        .is_some()
+    {
+        eprintln!(
+            "live capture support is not built (enable the `live` feature and install Npcap/libpcap)"
+        );
+        return Ok(());
+    }
+
+    println!(
+        "device={} filter={filter:?} datagrams={datagrams} payload_bytes={payload_bytes} attempts={} restarts={}",
+        source.device(),
+        stats.attempts,
+        stats.restarts
+    );
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct ReplayJson {
+    file: String,
+    datagrams: u64,
+    payload_bytes: u64,
+    packets_seen: u64,
+    skipped_non_udp: u64,
+    elapsed_ms: u128,
+}
+
+fn run_replay(
+    pcap: &Path,
+    count: Option<u64>,
+    seconds: Option<u64>,
+    json: Option<&Path>,
+) -> anyhow::Result<()> {
+    let source =
+        OfflineSource::new(pcap.to_path_buf()).with_options(OfflineOptions { max_packets: count });
+    let _ = seconds;
+    let summary = source.replay()?;
+
+    println!(
+        "file={} packets={} datagrams={} payload_bytes={} skipped_non_udp={} elapsed_ms={}",
+        pcap.display(),
+        summary.packets_seen,
+        summary.stats.datagrams,
+        summary.stats.payload_bytes,
+        summary.stats.skipped_non_udp,
+        summary.elapsed.as_millis()
+    );
+
+    if let Some(json_path) = json {
+        let record = ReplayJson {
+            file: pcap.display().to_string(),
+            datagrams: summary.stats.datagrams,
+            payload_bytes: summary.stats.payload_bytes,
+            packets_seen: summary.packets_seen,
+            skipped_non_udp: summary.stats.skipped_non_udp,
+            elapsed_ms: summary.elapsed.as_millis(),
+        };
+        let text = serde_json::to_string_pretty(&record).context("encode replay summary")?;
+        std::fs::write(json_path, text)
+            .with_context(|| format!("write {}", json_path.display()))?;
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct DumpMessageRecord {
+    operation_kind: &'static str,
+    operation_code: Option<u8>,
+    return_code: Option<i16>,
+    debug_message: Option<String>,
+    params: Vec<DumpParamRecord>,
+}
+
+#[derive(serde::Serialize)]
+struct DumpParamRecord {
+    key: u8,
+    value: String,
+}
+
+#[derive(serde::Serialize)]
+struct DumpPacketJson {
+    file: String,
+    datagrams: u64,
+    payload_bytes: u64,
+    decoded_frames: u64,
+    failed_frames: u64,
+    encrypted_frames: u64,
+    messages: Vec<DumpMessageRecord>,
+    errors: Vec<String>,
+}
+
+fn run_dump_packet(
+    pcap: &Path,
+    count: Option<u64>,
+    json: Option<&Path>,
+    canonical: bool,
+    check: Option<&Path>,
+    db: Option<&Path>,
+) -> anyhow::Result<()> {
+    let source =
+        OfflineSource::new(pcap.to_path_buf()).with_options(OfflineOptions { max_packets: count });
+    let mut reader = source.open()?;
+    let mut parser = albion_rust_photon::PhotonParser::new();
+    let mut dispatcher = albion_rust_albion::Dispatcher::new();
+    let mut store = match db {
+        Some(path) => Some(albion_rust_store::Store::open(path).context("open observations db")?),
+        None => None,
+    };
+    let mut decoded_frames = 0u64;
+    let mut failed_frames = 0u64;
+    let mut encrypted_frames = 0u64;
+    let mut payload_bytes = 0u64;
+    let mut observations = 0u64;
+    let mut records_stored = 0u64;
+    let mut lines = Vec::new();
+    let mut messages = Vec::new();
+    let mut errors = Vec::new();
+
+    while let Some(datagram) = reader.next_datagram()? {
+        payload_bytes += datagram.payload.len() as u64;
+        match parser.receive_packet(&datagram.payload) {
+            Ok(report) => {
+                decoded_frames += 1;
+                encrypted_frames += report.encrypted_frames as u64;
+                for message in report.messages {
+                    lines.push(albion_rust_photon::debug_line(&message));
+                    messages.push(dump_message_record(&message));
+
+                    let produced = dispatcher.handle(&message);
+                    if produced.is_empty() {
+                        continue;
+                    }
+                    observations += produced.len() as u64;
+                    if let Some(store) = store.as_mut() {
+                        let observed_at =
+                            albion_rust_core::clock::unix_millis(std::time::SystemTime::now());
+                        records_stored += store.insert_observations(&produced, observed_at)? as u64;
+                    }
+                }
+            }
+            Err(error) => {
+                failed_frames += 1;
+                errors.push(format!("datagram {}: {error}", reader.seen_packets()));
+            }
+        }
+    }
+
+    if let Some(store) = store.as_mut() {
+        store
+            .set_session_meta(
+                dispatcher.state().server_id,
+                &dispatcher.state().character_name,
+                &dispatcher.state().location_id,
+            )
+            .context("persist session meta")?;
+        eprintln!(
+            "observations={observations} records_stored={records_stored} orders_total={} histories_total={} gold_total={}",
+            store.order_count(),
+            store.history_count(),
+            store.gold_count()
+        );
+    }
+
+    let datagram_count = decoded_frames + failed_frames;
+
+    if let Some(expected_path) = check {
+        return check_golden(expected_path, &lines);
+    }
+
+    if canonical {
+        for line in &lines {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+
+    for line in &lines {
+        println!("{line}");
+    }
+    println!(
+        "file={} datagrams={} payload_bytes={} decoded_frames={} failed_frames={} encrypted_frames={}",
+        pcap.display(),
+        datagram_count,
+        payload_bytes,
+        decoded_frames,
+        failed_frames,
+        encrypted_frames
+    );
+
+    if let Some(json_path) = json {
+        let record = DumpPacketJson {
+            file: pcap.display().to_string(),
+            datagrams: datagram_count,
+            payload_bytes,
+            decoded_frames,
+            failed_frames,
+            encrypted_frames,
+            messages,
+            errors,
+        };
+        let text = serde_json::to_string_pretty(&record).context("encode packet dump")?;
+        std::fs::write(json_path, text)
+            .with_context(|| format!("write {}", json_path.display()))?;
+    }
+    Ok(())
+}
+
+fn run_orders(
+    item: &str,
+    location: Option<&str>,
+    db: Option<&Path>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let path = match db {
+        Some(path) => path.to_path_buf(),
+        None => paths::default_db_path().context("determine database path")?,
+    };
+    let store = albion_rust_store::Store::open(&path)
+        .with_context(|| format!("open observations db {}", path.display()))?;
+    let orders = store
+        .latest_orders(item, location)
+        .context("query local market orders")?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&orders).context("encode orders")?
+        );
+        return Ok(());
+    }
+
+    if orders.is_empty() {
+        println!("no local orders for item={item}");
+        return Ok(());
+    }
+
+    println!(
+        "{:<8} {:<14} {:>3} {:>3} {:>10} {:>6} {:<8} OBSERVED_AT",
+        "LOCATION", "ITEM", "QL", "EN", "PRICE", "AMOUNT", "TYPE"
+    );
+    for order in &orders {
+        println!(
+            "{:<8} {:<14} {:>3} {:>3} {:>10} {:>6} {:<8} {}",
+            order.location_id,
+            order.item_type_id,
+            order.quality_level,
+            order.enchantment_level,
+            order.unit_price_silver,
+            order.amount,
+            order.auction_type,
+            order.observed_at,
+        );
+    }
+    Ok(())
+}
+
+fn run_histories(item: i64, db: Option<&Path>, json: bool) -> anyhow::Result<()> {
+    let path = match db {
+        Some(path) => path.to_path_buf(),
+        None => paths::default_db_path().context("determine database path")?,
+    };
+    let store = albion_rust_store::Store::open(&path)
+        .with_context(|| format!("open observations db {}", path.display()))?;
+    let histories = store
+        .histories_for(item)
+        .context("query local market histories")?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&histories).context("encode histories")?
+        );
+        return Ok(());
+    }
+
+    if histories.is_empty() {
+        println!("no local histories for item={item}");
+        return Ok(());
+    }
+
+    println!(
+        "{:>10} {:<10} {:>3} {:>3} {:>12} {:>10} TIMESTAMP",
+        "ALBION_ID", "LOCATION", "QL", "TS", "ITEM_AMT", "SILVER"
+    );
+    for history in &histories {
+        println!(
+            "{:>10} {:<10} {:>3} {:>3} {:>12} {:>10} {}",
+            history.albion_id,
+            history.location_id,
+            history.quality_level,
+            history.timescale,
+            history.item_amount,
+            history.silver_amount,
+            history.timestamp,
+        );
+    }
+    Ok(())
+}
+
+fn run_gold(db: Option<&Path>, json: bool) -> anyhow::Result<()> {
+    let path = match db {
+        Some(path) => path.to_path_buf(),
+        None => paths::default_db_path().context("determine database path")?,
+    };
+    let store = albion_rust_store::Store::open(&path)
+        .with_context(|| format!("open observations db {}", path.display()))?;
+    let prices = store.gold_prices().context("query local gold prices")?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&prices).context("encode gold prices")?
+        );
+        return Ok(());
+    }
+
+    if prices.is_empty() {
+        println!("no local gold prices");
+        return Ok(());
+    }
+
+    println!("{:>10} TIMESTAMP", "PRICE");
+    for point in &prices {
+        println!("{:>10} {}", point.price, point.timestamp);
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct StatusSession {
+    server: String,
+    character: Option<String>,
+    location: Option<String>,
+    valid_location: bool,
+}
+
+#[derive(serde::Serialize)]
+struct StatusStore {
+    path: String,
+    schema_version: i64,
+    orders: i64,
+    histories: i64,
+    gold: i64,
+    size_bytes: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct StatusReport {
+    session: StatusSession,
+    store: StatusStore,
+    upload: albion_rust_upload::QueueDiagnostics,
+}
+
+fn run_status(config: &Config, db: Option<&Path>, json: bool) -> anyhow::Result<()> {
+    let path = match db {
+        Some(path) => path.to_path_buf(),
+        None => paths::default_db_path().context("determine database path")?,
+    };
+    let store = albion_rust_store::Store::open(&path)
+        .with_context(|| format!("open observations db {}", path.display()))?;
+    let queue = albion_rust_upload::Queue::open(&path)
+        .with_context(|| format!("open upload queue {}", path.display()))?;
+
+    let server = store
+        .get_meta("last_server")
+        .context("read last_server")?
+        .unwrap_or_else(|| config.server.key().to_string());
+    let character = store
+        .get_meta("last_character")
+        .context("read last_character")?;
+    let location = store
+        .get_meta("last_location")
+        .context("read last_location")?;
+    let valid_location = location
+        .as_deref()
+        .is_some_and(albion_rust_albion::is_valid_location);
+    let size_bytes = std::fs::metadata(&path).ok().map(|meta| meta.len());
+
+    let report = StatusReport {
+        session: StatusSession {
+            server,
+            character,
+            location,
+            valid_location,
+        },
+        store: StatusStore {
+            path: path.display().to_string(),
+            schema_version: store.schema_version(),
+            orders: store.order_count(),
+            histories: store.history_count(),
+            gold: store.gold_count(),
+            size_bytes,
+        },
+        upload: queue.diagnostics().context("compute upload queue stats")?,
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).context("encode status")?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "session: server={} character={} location={} valid_location={}",
+        report.session.server,
+        report.session.character.as_deref().unwrap_or("-"),
+        report.session.location.as_deref().unwrap_or("-"),
+        report.session.valid_location
+    );
+    println!(
+        "store: path={} schema={} orders={} histories={} gold={} size_bytes={}",
+        report.store.path,
+        report.store.schema_version,
+        report.store.orders,
+        report.store.histories,
+        report.store.gold,
+        report
+            .store
+            .size_bytes
+            .map_or_else(|| "-".to_string(), |bytes| bytes.to_string())
+    );
+    println!(
+        "upload: pending={} inflight={} done={} failed={} oldest_due={} last_error={}",
+        report.upload.pending,
+        report.upload.inflight,
+        report.upload.done,
+        report.upload.failed,
+        report
+            .upload
+            .oldest_due
+            .map_or_else(|| "-".to_string(), |value| value.to_string()),
+        report.upload.last_error.as_deref().unwrap_or("-")
+    );
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct UploadJson {
+    file: String,
+    server: String,
+    endpoint: Option<String>,
+    dry_run: bool,
+    observations: u64,
+    enqueued: u64,
+    duplicates: u64,
+    accepted: u32,
+    retried: u32,
+    failed: u32,
+    skipped: u32,
+    queue: albion_rust_upload::QueueStats,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_upload(
+    config: &Config,
+    pcap: &Path,
+    endpoint: Option<&str>,
+    server: Option<&str>,
+    db: Option<&Path>,
+    dry_run: bool,
+    count: Option<u64>,
+    json: Option<&Path>,
+) -> anyhow::Result<()> {
+    let server_id = match server {
+        Some(raw) => ServerId::parse_key(raw).with_context(|| format!("unknown server {raw:?}"))?,
+        None => config.server,
+    };
+    let db_path = match db {
+        Some(path) => path.to_path_buf(),
+        None => paths::default_db_path().context("determine database path")?,
+    };
+    let queue = albion_rust_upload::Queue::open(&db_path)
+        .with_context(|| format!("open upload queue {}", db_path.display()))?;
+    let upload_config = albion_rust_upload::UploaderConfig {
+        server: server_id,
+        base_url: endpoint.map(str::to_string),
+        topics: config.upload.topics.clone(),
+        enabled: config.upload.enabled || endpoint.is_some(),
+        ..albion_rust_upload::UploaderConfig::default()
+    };
+    let uploader = albion_rust_upload::Uploader::new(queue, upload_config)?;
+
+    let source =
+        OfflineSource::new(pcap.to_path_buf()).with_options(OfflineOptions { max_packets: count });
+    let mut reader = source.open()?;
+    let mut parser = albion_rust_photon::PhotonParser::new();
+    let mut dispatcher = albion_rust_albion::Dispatcher::new();
+    dispatcher.state_mut().set_server_id(server_id);
+
+    let now = albion_rust_core::clock::unix_millis(std::time::SystemTime::now());
+    let mut observations = 0u64;
+    let mut enqueued = 0u64;
+    let mut duplicates = 0u64;
+
+    while let Some(datagram) = reader.next_datagram()? {
+        let Ok(report) = parser.receive_packet(&datagram.payload) else {
+            continue;
+        };
+        for message in report.messages {
+            for observation in dispatcher.handle(&message) {
+                observations += 1;
+                match uploader.enqueue_observation(&observation, now)? {
+                    Some(albion_rust_upload::EnqueueOutcome::Enqueued(_)) => enqueued += 1,
+                    Some(albion_rust_upload::EnqueueOutcome::Duplicate) => duplicates += 1,
+                    None => {}
+                }
+            }
+        }
+    }
+
+    let mut summary = albion_rust_upload::RunSummary::default();
+    if !dry_run {
+        if uploader.is_paused() {
+            eprintln!(
+                "uploads disabled (upload.enabled = false and no --endpoint); queue left undrained"
+            );
+        } else {
+            let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
+            summary = runtime
+                .block_on(uploader.run_once())
+                .context("drain upload queue")?;
+        }
+    }
+
+    let store = albion_rust_store::Store::open(&db_path)
+        .with_context(|| format!("open observations db {}", db_path.display()))?;
+    store
+        .set_session_meta(
+            dispatcher.state().server_id,
+            &dispatcher.state().character_name,
+            &dispatcher.state().location_id,
+        )
+        .context("persist session meta")?;
+
+    let stats = uploader
+        .queue()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .stats()?;
+
+    if dry_run {
+        println!(
+            "dry_run=true server={} observations={observations} enqueued={enqueued} \
+             duplicates={duplicates} queue_pending={} queue_done={} queue_failed={}",
+            server_id.key(),
+            stats.pending,
+            stats.done,
+            stats.failed
+        );
+    } else {
+        println!(
+            "server={} endpoint={} observations={observations} enqueued={enqueued} \
+             duplicates={duplicates} accepted={} retried={} failed={} skipped={} \
+             queue_pending={} queue_done={} queue_failed={}",
+            server_id.key(),
+            uploader.base_url(),
+            summary.accepted,
+            summary.retried,
+            summary.failed,
+            summary.skipped,
+            stats.pending,
+            stats.done,
+            stats.failed
+        );
+    }
+
+    if let Some(json_path) = json {
+        let record = UploadJson {
+            file: pcap.display().to_string(),
+            server: server_id.key().to_string(),
+            endpoint: endpoint.map(str::to_string),
+            dry_run,
+            observations,
+            enqueued,
+            duplicates,
+            accepted: summary.accepted,
+            retried: summary.retried,
+            failed: summary.failed,
+            skipped: summary.skipped,
+            queue: stats,
+        };
+        let text = serde_json::to_string_pretty(&record).context("encode upload summary")?;
+        std::fs::write(json_path, text)
+            .with_context(|| format!("write {}", json_path.display()))?;
+    }
+
+    Ok(())
+}
+
+fn check_golden(expected_path: &Path, actual: &[String]) -> anyhow::Result<()> {
+    let raw = std::fs::read_to_string(expected_path)
+        .with_context(|| format!("read golden {}", expected_path.display()))?;
+    let expected: Vec<&str> = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let actual: Vec<&str> = actual.iter().map(|line| line.trim_end()).collect();
+
+    if expected == actual {
+        println!(
+            "ok: {} lines match {}",
+            actual.len(),
+            expected_path.display()
+        );
+        return Ok(());
+    }
+
+    if expected.len() != actual.len() {
+        eprintln!(
+            "golden line count mismatch: expected {} got {} ({})",
+            expected.len(),
+            actual.len(),
+            expected_path.display()
+        );
+    }
+    for (index, (want, got)) in expected.iter().zip(actual.iter()).enumerate() {
+        if want != got {
+            eprintln!(
+                "mismatch at line {}:\n  golden: {want}\n  actual: {got}",
+                index + 1
+            );
+        }
+    }
+    anyhow::bail!("golden check failed for {}", expected_path.display());
+}
+
+fn dump_message_record(message: &albion_rust_photon::PhotonMessage) -> DumpMessageRecord {
+    use albion_rust_photon::MessageKind;
+
+    let (operation_kind, operation_code, return_code, debug_message) = match &message.kind {
+        MessageKind::Request { operation_code } => ("request", Some(*operation_code), None, None),
+        MessageKind::Response {
+            operation_code,
+            return_code,
+            debug_message,
+        } => (
+            "response",
+            Some(*operation_code),
+            Some(*return_code),
+            Some(debug_message.clone()),
+        ),
+        MessageKind::Event { code } => ("event", Some(*code), None, None),
+        MessageKind::Encrypted => ("encrypted", None, None, None),
+    };
+    let params = message
+        .params
+        .iter()
+        .map(|(key, value)| DumpParamRecord {
+            key: *key,
+            value: albion_rust_photon::format_value(value, 0),
+        })
+        .collect();
+    DumpMessageRecord {
+        operation_kind,
+        operation_code,
+        return_code,
+        debug_message,
+        params,
+    }
+}
+
+fn self_check() {
+    albion_rust_capture::self_check();
+    albion_rust_photon::self_check();
+    albion_rust_albion::self_check();
+    albion_rust_store::self_check();
+    albion_rust_upload::self_check();
+    println!("ok");
+}
+
+fn load_config(explicit: Option<&Path>) -> anyhow::Result<Config> {
+    let path = match explicit {
+        Some(p) => Some(p.to_path_buf()),
+        None => paths::default_config_path().filter(|p| p.exists()),
+    };
+    let Some(path) = path else {
+        return Ok(Config::default());
+    };
+    let src = std::fs::read_to_string(&path)
+        .with_context(|| format!("read config {}", path.display()))?;
+    Config::from_toml(&src).with_context(|| format!("parse config {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+}

@@ -1,0 +1,2 @@
+# synthetic albion-rust golden; regenerate from Go -debug via scripts/go-debug-diff.sh
+OperationRequest: [51] - 0:"T4_BAG" 253:51 255:123

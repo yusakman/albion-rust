@@ -1,0 +1,626 @@
+//! SQLite schema, migrations, and queries for Albion Rust.
+//!
+//! M3 stores observed market orders locally with a snapshot-based dedup index so
+//! replaying the same capture does not duplicate floods.
+
+use std::path::Path;
+
+use albion_rust_albion::Observation;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use thiserror::Error;
+
+const SCHEMA_VERSION: i64 = 2;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+pub type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+/// A market order as read back from the local database.
+#[derive(Debug, Clone, Serialize)]
+pub struct StoredOrder {
+    pub order_id: i64,
+    pub item_type_id: String,
+    pub item_group_type_id: Option<String>,
+    pub location_id: String,
+    pub quality_level: i64,
+    pub enchantment_level: i64,
+    pub unit_price_silver: i64,
+    pub amount: i64,
+    pub auction_type: String,
+    pub expires: Option<String>,
+    pub source: String,
+    pub observed_at: i64,
+}
+
+/// One price-history point as read back from the local database.
+#[derive(Debug, Clone, Serialize)]
+pub struct StoredHistory {
+    pub albion_id: i64,
+    pub location_id: String,
+    pub quality_level: i64,
+    pub timescale: i64,
+    pub item_amount: i64,
+    pub silver_amount: i64,
+    pub timestamp: i64,
+    pub observed_at: i64,
+}
+
+/// One gold-price point as read back from the local database.
+#[derive(Debug, Clone, Serialize)]
+pub struct StoredGold {
+    pub timestamp: i64,
+    pub price: i64,
+    pub observed_at: i64,
+}
+
+/// Local SQLite store.
+#[derive(Debug)]
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Open (creating if needed) the database at `path` and apply migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::from_connection(conn)
+    }
+
+    /// Open an in-memory database (tests).
+    pub fn open_in_memory() -> Result<Self> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL").ok();
+        conn.pragma_update(None, "foreign_keys", "ON").ok();
+        let store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS observed_orders (
+                observed_at       INTEGER NOT NULL,
+                server_id         INTEGER NOT NULL DEFAULT 0,
+                order_id          INTEGER NOT NULL,
+                item_type_id      TEXT    NOT NULL,
+                item_group_type_id TEXT,
+                location_id       TEXT    NOT NULL,
+                quality_level     INTEGER NOT NULL,
+                enchantment_level INTEGER NOT NULL,
+                unit_price_silver INTEGER NOT NULL,
+                amount            INTEGER NOT NULL,
+                auction_type      TEXT    NOT NULL,
+                expires           TEXT,
+                source            TEXT    NOT NULL,
+                snapshot_hash     TEXT    NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_observed_orders_snapshot
+                ON observed_orders (server_id, snapshot_hash, order_id);
+
+            CREATE INDEX IF NOT EXISTS ix_observed_orders_item
+                ON observed_orders (server_id, item_type_id, location_id, observed_at DESC);
+
+            CREATE TABLE IF NOT EXISTS observed_histories (
+                observed_at     INTEGER NOT NULL,
+                server_id       INTEGER NOT NULL DEFAULT 0,
+                albion_id       INTEGER NOT NULL,
+                location_id     TEXT    NOT NULL,
+                quality_level   INTEGER NOT NULL,
+                timescale       INTEGER NOT NULL,
+                item_amount     INTEGER NOT NULL,
+                silver_amount   INTEGER NOT NULL,
+                ts              INTEGER NOT NULL,
+                snapshot_hash   TEXT    NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_observed_histories_snapshot
+                ON observed_histories (server_id, snapshot_hash, ts);
+
+            CREATE INDEX IF NOT EXISTS ix_observed_histories_item
+                ON observed_histories (server_id, albion_id, location_id, observed_at DESC);
+
+            CREATE TABLE IF NOT EXISTS observed_gold (
+                observed_at INTEGER NOT NULL,
+                server_id   INTEGER NOT NULL DEFAULT 0,
+                ts          INTEGER NOT NULL,
+                price       INTEGER NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_observed_gold
+                ON observed_gold (server_id, ts);
+
+            CREATE INDEX IF NOT EXISTS ix_observed_gold_ts
+                ON observed_gold (server_id, ts DESC);
+            "#,
+        )?;
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEMA_VERSION.to_string()],
+        )?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn schema_version(&self) -> i64 {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Insert or overwrite a `meta` key (used for last-session bookkeeping).
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Read a `meta` value, if present.
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Persist the current session identity for `albion-rust status`.
+    pub fn set_session_meta(
+        &self,
+        server: Option<albion_rust_core::ServerId>,
+        character: &str,
+        location: &str,
+    ) -> Result<()> {
+        if let Some(server) = server {
+            self.set_meta("last_server", server.key())?;
+        }
+        self.set_meta("last_character", character)?;
+        self.set_meta("last_location", location)?;
+        Ok(())
+    }
+
+    /// Persist market-order observations, returning the number of new rows.
+    ///
+    /// Identical snapshots (same server, source and orders) are ignored via the
+    /// unique snapshot index, so replaying a capture is idempotent.
+    pub fn insert_observations(
+        &mut self,
+        observations: &[Observation],
+        observed_at: i64,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut inserted = 0usize;
+        {
+            let mut order_statement = tx.prepare(
+                "INSERT OR IGNORE INTO observed_orders (
+                    observed_at, server_id, order_id, item_type_id, item_group_type_id,
+                    location_id, quality_level, enchantment_level, unit_price_silver,
+                    amount, auction_type, expires, source, snapshot_hash
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            )?;
+            let mut history_statement = tx.prepare(
+                "INSERT OR IGNORE INTO observed_histories (
+                    observed_at, server_id, albion_id, location_id, quality_level,
+                    timescale, item_amount, silver_amount, ts, snapshot_hash
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            let mut gold_statement = tx.prepare(
+                "INSERT OR IGNORE INTO observed_gold (observed_at, server_id, ts, price)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for observation in observations {
+                match observation {
+                    Observation::MarketOrders(snapshot) => {
+                        let server_id = i64::from(snapshot.server_id.map_or(0, |s| s.numeric()));
+                        for order in &snapshot.orders {
+                            inserted += order_statement.execute(params![
+                                observed_at,
+                                server_id,
+                                order.id,
+                                order.item_type_id,
+                                order.item_group_type_id,
+                                order.location_id(),
+                                order.quality_level(),
+                                order.enchantment_level(),
+                                order.unit_price_silver,
+                                order.amount,
+                                order.auction_type,
+                                order.expires,
+                                snapshot.source.as_str(),
+                                snapshot.snapshot_hash,
+                            ])?;
+                        }
+                    }
+                    Observation::MarketHistories(history) => {
+                        let server_id = i64::from(history.server_id.map_or(0, |s| s.numeric()));
+                        for entry in &history.entries {
+                            inserted += history_statement.execute(params![
+                                observed_at,
+                                server_id,
+                                history.albion_id,
+                                history.location_id,
+                                history.quality_level,
+                                history.timescale,
+                                entry.item_amount,
+                                entry.silver_amount,
+                                entry.timestamp,
+                                history.snapshot_hash,
+                            ])?;
+                        }
+                    }
+                    Observation::GoldPrices(gold) => {
+                        let server_id = i64::from(gold.server_id.map_or(0, |s| s.numeric()));
+                        let count = gold.prices.len().min(gold.timestamps.len());
+                        for index in 0..count {
+                            inserted += gold_statement.execute(params![
+                                observed_at,
+                                server_id,
+                                gold.timestamps[index],
+                                gold.prices[index],
+                            ])?;
+                        }
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Latest order for each order id for `item_type_id`, optionally filtered by
+    /// location, sorted by ascending unit price.
+    pub fn latest_orders(
+        &self,
+        item_type_id: &str,
+        location: Option<&str>,
+    ) -> Result<Vec<StoredOrder>> {
+        let mut statement = self.conn.prepare(
+            "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
+                    enchantment_level, unit_price_silver, amount, auction_type, expires,
+                    source, observed_at
+             FROM observed_orders o
+             WHERE o.item_type_id = ?1
+               AND (?2 IS NULL OR o.location_id = ?2)
+               AND o.observed_at = (
+                   SELECT MAX(i.observed_at) FROM observed_orders i
+                   WHERE i.order_id = o.order_id
+                     AND i.server_id = o.server_id
+                     AND i.item_type_id = o.item_type_id
+               )
+             ORDER BY o.unit_price_silver ASC, o.order_id ASC",
+        )?;
+        let rows = statement.query_map(params![item_type_id, location], |row| {
+            Ok(StoredOrder {
+                order_id: row.get(0)?,
+                item_type_id: row.get(1)?,
+                item_group_type_id: row.get(2)?,
+                location_id: row.get(3)?,
+                quality_level: row.get(4)?,
+                enchantment_level: row.get(5)?,
+                unit_price_silver: row.get(6)?,
+                amount: row.get(7)?,
+                auction_type: row.get(8)?,
+                expires: row.get(9)?,
+                source: row.get(10)?,
+                observed_at: row.get(11)?,
+            })
+        })?;
+        let mut orders = Vec::new();
+        for row in rows {
+            orders.push(row?);
+        }
+        Ok(orders)
+    }
+
+    #[must_use]
+    pub fn order_count(&self) -> i64 {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM observed_orders", [], |row| row.get(0))
+            .unwrap_or(0)
+    }
+
+    /// Local price-history points for `albion_id`, newest bucket first.
+    pub fn histories_for(&self, albion_id: i64) -> Result<Vec<StoredHistory>> {
+        let mut statement = self.conn.prepare(
+            "SELECT albion_id, location_id, quality_level, timescale, item_amount,
+                    silver_amount, ts, observed_at
+             FROM observed_histories
+             WHERE albion_id = ?1
+             ORDER BY ts DESC, observed_at DESC",
+        )?;
+        let rows = statement.query_map(params![albion_id], |row| {
+            Ok(StoredHistory {
+                albion_id: row.get(0)?,
+                location_id: row.get(1)?,
+                quality_level: row.get(2)?,
+                timescale: row.get(3)?,
+                item_amount: row.get(4)?,
+                silver_amount: row.get(5)?,
+                timestamp: row.get(6)?,
+                observed_at: row.get(7)?,
+            })
+        })?;
+        let mut histories = Vec::new();
+        for row in rows {
+            histories.push(row?);
+        }
+        Ok(histories)
+    }
+
+    #[must_use]
+    pub fn history_count(&self) -> i64 {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM observed_histories", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Local gold-price points, newest timestamp first.
+    pub fn gold_prices(&self) -> Result<Vec<StoredGold>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT ts, price, observed_at FROM observed_gold ORDER BY ts DESC")?;
+        let rows = statement.query_map([], |row| {
+            Ok(StoredGold {
+                timestamp: row.get(0)?,
+                price: row.get(1)?,
+                observed_at: row.get(2)?,
+            })
+        })?;
+        let mut points = Vec::new();
+        for row in rows {
+            points.push(row?);
+        }
+        Ok(points)
+    }
+
+    #[must_use]
+    pub fn gold_count(&self) -> i64 {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM observed_gold", [], |row| row.get(0))
+            .unwrap_or(0)
+    }
+}
+
+/// Marker used by `albion-rust-app`'s `self-check`.
+pub fn self_check() {
+    let _ = albion_rust_core::ServerId::Asia;
+    let _ = count_market_orders(&[]);
+}
+
+fn count_market_orders(observations: &[Observation]) -> usize {
+    observations.iter().map(Observation::record_count).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use albion_rust_albion::{
+        AuctionSource, GoldPricesObservation, MarketHistoriesObservation, MarketHistoryEntry,
+        MarketOrder, MarketOrdersObservation, RequestContext,
+    };
+
+    fn sample(source: AuctionSource, hash: &str) -> Observation {
+        Observation::MarketOrders(MarketOrdersObservation {
+            source,
+            server_id: None,
+            location_id: "3005".to_string(),
+            context: Some(RequestContext::default()),
+            snapshot_hash: hash.to_string(),
+            orders: vec![
+                MarketOrder {
+                    id: 1,
+                    item_type_id: "T4_BAG".to_string(),
+                    location_id: Some("3005".to_string()),
+                    unit_price_silver: 100,
+                    amount: 5,
+                    auction_type: "offer".to_string(),
+                    ..MarketOrder::default()
+                },
+                MarketOrder {
+                    id: 2,
+                    item_type_id: "T4_BAG".to_string(),
+                    location_id: Some("3005".to_string()),
+                    unit_price_silver: 50,
+                    amount: 3,
+                    auction_type: "offer".to_string(),
+                    ..MarketOrder::default()
+                },
+            ],
+        })
+    }
+
+    #[test]
+    fn inserts_and_queries_latest_orders() {
+        let mut store = Store::open_in_memory().expect("open");
+        assert_eq!(store.schema_version(), SCHEMA_VERSION);
+        let inserted = store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1000)
+            .unwrap();
+        assert_eq!(inserted, 2);
+        assert_eq!(store.order_count(), 2);
+
+        let orders = store.latest_orders("T4_BAG", None).unwrap();
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[0].unit_price_silver, 50);
+        assert_eq!(orders[1].unit_price_silver, 100);
+    }
+
+    #[test]
+    fn duplicate_snapshot_is_idempotent() {
+        let mut store = Store::open_in_memory().expect("open");
+        let sample = sample(AuctionSource::Offers, "h1");
+        assert_eq!(
+            store
+                .insert_observations(std::slice::from_ref(&sample), 1000)
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.insert_observations(&[sample], 2000).unwrap(), 0);
+        assert_eq!(store.order_count(), 2);
+    }
+
+    #[test]
+    fn changed_price_records_a_new_observation() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1000)
+            .unwrap();
+        let mut updated = sample(AuctionSource::Offers, "h2");
+        let Observation::MarketOrders(snapshot) = &mut updated else {
+            panic!("expected market orders");
+        };
+        snapshot.orders[0].unit_price_silver = 80;
+        store.insert_observations(&[updated], 2000).unwrap();
+        let orders = store.latest_orders("T4_BAG", None).unwrap();
+        // Order 1 now reports the newer price, order 2 is unchanged.
+        let order1 = orders.iter().find(|o| o.order_id == 1).unwrap();
+        assert_eq!(order1.unit_price_silver, 80);
+    }
+
+    #[test]
+    fn location_filter_is_applied() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1000)
+            .unwrap();
+        assert_eq!(
+            store.latest_orders("T4_BAG", Some("9999")).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store.latest_orders("T4_BAG", Some("3005")).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn inserts_and_queries_histories() {
+        let mut store = Store::open_in_memory().expect("open");
+        let observation = Observation::MarketHistories(MarketHistoriesObservation {
+            server_id: None,
+            location_id: "3005".to_string(),
+            albion_id: 2006,
+            quality_level: 1,
+            timescale: 2,
+            snapshot_hash: "hh1".to_string(),
+            entries: vec![
+                MarketHistoryEntry {
+                    item_amount: 10,
+                    silver_amount: 1000,
+                    timestamp: 100,
+                },
+                MarketHistoryEntry {
+                    item_amount: 20,
+                    silver_amount: 2000,
+                    timestamp: 200,
+                },
+            ],
+        });
+        assert_eq!(
+            store
+                .insert_observations(std::slice::from_ref(&observation), 1000)
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.history_count(), 2);
+        // Re-inserting the same snapshot is idempotent.
+        assert_eq!(store.insert_observations(&[observation], 2000).unwrap(), 0);
+        assert_eq!(store.history_count(), 2);
+
+        let histories = store.histories_for(2006).unwrap();
+        assert_eq!(histories.len(), 2);
+        assert_eq!(histories[0].timestamp, 200);
+    }
+
+    #[test]
+    fn inserts_and_queries_gold() {
+        let mut store = Store::open_in_memory().expect("open");
+        let observation = Observation::GoldPrices(GoldPricesObservation {
+            server_id: None,
+            prices: vec![3000, 3050],
+            timestamps: vec![100, 200],
+            snapshot_hash: "g1".to_string(),
+        });
+        assert_eq!(
+            store
+                .insert_observations(std::slice::from_ref(&observation), 1000)
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.gold_count(), 2);
+        // A repeated timestamp is ignored (unique on server_id/ts).
+        assert_eq!(store.insert_observations(&[observation], 2000).unwrap(), 0);
+        assert_eq!(store.gold_count(), 2);
+
+        let gold = store.gold_prices().unwrap();
+        assert_eq!(gold.len(), 2);
+        assert_eq!(gold[0].timestamp, 200);
+        assert_eq!(gold[0].price, 3050);
+    }
+
+    #[test]
+    fn meta_round_trips_and_overwrites() {
+        let store = Store::open_in_memory().expect("open");
+        assert_eq!(store.get_meta("last_character").unwrap(), None);
+        store.set_meta("last_character", "Hero").unwrap();
+        assert_eq!(
+            store.get_meta("last_character").unwrap().as_deref(),
+            Some("Hero")
+        );
+        store.set_meta("last_character", "Villain").unwrap();
+        assert_eq!(
+            store.get_meta("last_character").unwrap().as_deref(),
+            Some("Villain")
+        );
+        store
+            .set_session_meta(Some(albion_rust_core::ServerId::Europe), "Hero", "3005")
+            .unwrap();
+        assert_eq!(
+            store.get_meta("last_server").unwrap().as_deref(),
+            Some("europe")
+        );
+        assert_eq!(
+            store.get_meta("last_location").unwrap().as_deref(),
+            Some("3005")
+        );
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "albion-rust-albion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Albion protocol layer: dispatch, handlers, and session state for Albion Rust"
+
+[lints]
+workspace = true
+
+[dependencies]
+albion-rust-core = { path = "../albion-rust-core" }
+albion-rust-photon = { path = "../albion-rust-photon" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

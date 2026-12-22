@@ -1,0 +1,2 @@
+# synthetic albion-rust golden; regenerate from Go -debug via scripts/go-debug-diff.sh
+EventDataType: [88] - 1:5 2:true 252:88

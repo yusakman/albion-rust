@@ -1,0 +1,27 @@
+[package]
+name = "albion-rust-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Packet capture sources (live and offline pcap replay) for Albion Rust"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+live = ["dep:pcap"]
+
+[dependencies]
+crossbeam-channel.workspace = true
+etherparse.workspace = true
+pcap = { workspace = true, optional = true }
+pcap-file.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3.15"
