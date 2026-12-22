@@ -167,7 +167,7 @@ impl SessionState {
     /// Cache an `AuctionGetItemAverageStats` request keyed by its message id.
     ///
     /// The `1` param carries the item id; ids 129..256 arrive as negative bytes
-    /// and are corrected by adding 256 (`PLAN.md` §3.2).
+    /// and are corrected by adding 256.
     pub fn record_history_request(&mut self, params: &std::collections::BTreeMap<u8, Value>) {
         let message_id = params.get(&PARAM_MESSAGE_ID).and_then(value_as_u64);
         let request = HistoryRequest {

@@ -15,17 +15,20 @@ Track A (read API).
 - `crates/albion-rust-albion` — dispatch, handlers, session state
 - `crates/albion-rust-store` — SQLite schema + queries
 - `crates/albion-rust-upload` — PoW solver, ingest HTTP, queue
+- `crates/albion-rust-aodp` — AODP read API client (prices, arbitrage)
+- `crates/albion-rust-market` — cross-city price analysis + formatting
 - `crates/albion-rust-ui` — egui/eframe desktop view (feature `ui`)
 - `crates/albion-rust-app` — binary `albion-rust`
 
-Read `PLAN.md` and `docs/PROTOCOL.md` before protocol work. AODP read API
-must support all servers (`west`/`east`/`europe`) via `ServerId`.
+Read `docs/PROTOCOL.md` before protocol work (the planning notes in `PLAN.md`
+are kept local and unpublished). AODP read API must support all servers
+(`west`/`east`/`europe`) via `ServerId`.
 
 ## Code rules
 
 - No `unsafe` (`unsafe_code = "forbid"`).
 - Do not add comments unless they explain non-obvious protocol invariants.
-- Never copy code/assets from AFM projects (non-commercial license). Porting
+- Never copy code/assets from non-commercial-licensed Albion clients. Porting
   from `ao-data/albiondata-client` (MIT) requires an entry in
   `THIRD_PARTY_NOTICES.md`.
 - Keep capture/decoding off the async runtime and never block on upload/DB.
@@ -76,7 +79,7 @@ city) may see none of these, so every city order is dropped
 `packets N · market updates 0`. This is expected behavior, not a decode bug.
 Remedy: type the city id into the app's **Location override** (e.g. `4002` = Fort
 Sterling) — it applies immediately and is persisted — or zone into the city once.
-See README "Packets arrive but no rows" and `docs/TEST_PLAN_M6.md` §9 Issue #4.
+See README "Packets arrive but no rows" and `docs/PROTOCOL.md` §7.
 
 ## Live capture (Windows)
 

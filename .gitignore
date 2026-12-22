@@ -20,6 +20,10 @@
 /PLAN.md
 /docs/TEST_PLAN*.md
 /docs/NEXT_SESSION_*.md
+/docs/LIVE_CAPTURE_FIX_*.md
+
+# Root-level scratch binaries / notes
+/*.rs
 
 # Editor / OS cruft
 .DS_Store

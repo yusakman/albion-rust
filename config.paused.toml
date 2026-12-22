@@ -1,4 +1,0 @@
-server = "east"
-
-[upload]
-enabled = false

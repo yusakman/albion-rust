@@ -144,7 +144,7 @@ session): 11,268 / 11,298 frames decoded, `failed_frames=30`, 0 encrypted.
 - Auction requests (`param 255` message id) are cached and matched to the
   response; quality/enchantment fall back to the request context.
 - Auction requests/responses carry a `255` message id (`AuctionGet*` /
-  `AuctionGetItemAverageStats` pairing), as `PLAN.md` predicted.
+  `AuctionGetItemAverageStats` pairing).
 - **Price history** (`markethistories.ingest`) is op **`95`**
   (`AuctionGetItemAverageStats`). Request `param`s: `1` = item id (ids 129..256
   arrive as negative bytes; add 256), `2` = quality, `3` = timescale; a `255`

@@ -6,8 +6,8 @@
 //! per (item, city, quality) with the cheapest listing and highest buy order.
 //!
 //! Requests are always sent with gzip encoding: AODP throttles clients that do
-//! not send `Accept-Encoding` to one request per five minutes (see `PLAN.md`
-//! §3.3). All three game servers are supported via `ServerId`.
+//! not send `Accept-Encoding` to one request per five minutes. All three game
+//! servers are supported via `ServerId`.
 
 pub mod error;
 pub mod prices;

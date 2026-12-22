@@ -31,6 +31,32 @@ See `docs/PROTOCOL.md` for what has been reverse-engineered and
 `docs/DEVIATIONS.md` for where behavior intentionally differs from the MIT
 reference client.
 
+## Roadmap
+
+Track B (capture → decode → store → optional upload → local view) comes first;
+Track A (read API and analytics) is purely additive. `[x]` done, `[~]` in
+progress, `[ ]` not started.
+
+- `[x]` **M0 — Bootstrap** — workspace, core crate, CLI, docs, CI gate.
+- `[x]` **M1 — Capture** — offline replay + `replay` / `dump-packet` CLI; live
+  capture works under the `live` feature (needs the Npcap runtime).
+- `[x]` **M2 — Photon / Protocol18 decoder** — framing, fragments, type tags,
+  with golden fixture tests.
+- `[x]` **M3 — Market orders** — dispatch, session state, SQLite store, CLI
+  readers.
+- `[x]` **M4 — Uploader + queue** — PoW solver, ingest client, persistent queue
+  with dedup and crash recovery; off by default pending an opt-in UI toggle.
+- `[~]` **M5 — Remaining topics + resilience** — histories, gold, bandit events;
+  hardening against packet loss and reconnects.
+- `[x]` **M6 — Local-first desktop view** — egui/eframe UI that reads only the
+  local store, plus the self-capturing desktop mode.
+- `[~]` **M7 — AODP read API** — current prices and the cross-city `best`
+  command/UI tab; history, charts, and analytics still pending.
+- `[ ]` **M8+ — Analytics** — price alerts, watchlists, crafting/refining
+  margins, CSV export, tray/autostart, per-OS installers.
+- Ongoing — keep the `EventCodes` / `OperationCodes` tables pinned to the
+  reference client and add fixtures for each new handler.
+
 ## Safety and scope
 
 Albion Rust is a **passive observer only**:
@@ -59,6 +85,38 @@ pcap (UDP 5056) ──► capture ──► Photon/Protocol18 decode ──► d
   bounded async queue, so neither DB locks nor upload latency block capture.
 - Tokio is used only for HTTP (and a future UI bridge); capture and decoding stay
   on plain threads.
+
+## Why Rust
+
+This project lives or dies on the capture path, and that is exactly the shape of
+work Rust was built for:
+
+- **No GC pauses in the capture loop.** Opening a market or changing zones can
+  arrive as a burst of hundreds of UDP datagrams per second on one socket. A
+  garbage collector stopping the world mid-burst drops datagrams, and a dropped
+  datagram is a lost market snapshot. Rust's deterministic memory management
+  keeps per-packet work bounded and jitter-free, with a small footprint that can
+  passively sniff for hours without warming up or spiking CPU.
+- **Memory safety while parsing untrusted input.** The decoder walks
+  length-prefixed Photon frames, Protocol18 type tags, and fragment-reassembly
+  tables — precisely the code where buffer overflows and out-of-bounds reads
+  live in C/C++. Rust's bounds-checked slices and ownership model make the
+  parser safe *by construction* with no runtime cost, and the whole workspace
+  sets `unsafe_code = "forbid"`.
+- **Fearless concurrency for the pipeline.** Capture, decode, SQLite writes, and
+  the optional uploader run on separate threads and channels. The borrow checker
+  rejects data races on session state at compile time, so "capture never blocks
+  on the DB or upload" is a guarantee the compiler helps enforce, not a
+  convention we hope people follow.
+- **One static binary, no runtime.** The desktop client ships as a single `.exe`
+  with no JVM/.NET/Node/Python runtime to install — unlike the Go reference
+  client (a ~7 MB binary plus toolchain) or the .NET/Python desktop
+  alternatives. A non-developer just downloads and runs it.
+- **A correctness gate you can script.** A strong type system models the
+  protocol tag/value tree, malformed packets are ordinary `Result`s instead of
+  exceptions, and `cargo fmt` / `clippy -D warnings` / `cargo test` give one
+  reproducible quality gate. `rusqlite` bundles SQLite, so there is no system
+  dependency to version-match.
 
 ## Workspace layout
 
@@ -190,7 +248,7 @@ crate.
 Build with the `desktop` feature (`ui` + `live`) and the window gains a
 **Start capture / Stop capture** button that runs the whole pipeline —
 live capture → Photon/Protocol18 decode → local SQLite store — inside the app
-itself, the same way the AFM/AODP clients work. This is the intended way for
+itself, the same way the AODP clients work. This is the intended way for
 non-developers to use it:
 
 ```sh
@@ -226,7 +284,7 @@ Fix it either way:
 
 This is a known, documented behavior (not a decode fault): the app logs
 `dropping market orders: no order resolved to a location` on each dropped
-snapshot. See `docs/PROTOCOL.md` §7 and `docs/TEST_PLAN_M6.md` §9.
+snapshot. See `docs/PROTOCOL.md` §7.
 
 ## Best price across cities
 
@@ -304,15 +362,32 @@ histories, gold prices, session `meta`, and the upload queue/log. Default
 retention is 7 days (configurable). Queries are indexed for per-item/per-location
 lookups.
 
+## Contributing
+
+Contributions are welcome — bug reports, protocol notes, docs, and code. Before
+opening a pull request, read [`CONTRIBUTING.md`](CONTRIBUTING.md) and run the
+same gate CI uses:
+
+```sh
+./scripts/ci.sh   # fmt --check, clippy -D warnings, test, --help
+```
+
+The scope is deliberately narrow: **passive observation only** (no memory
+access, no injection, no traffic modification, no automation), no `unsafe` code,
+and no code or assets from non-commercial-licensed Albion clients. Ports from the
+MIT-licensed `ao-data/albiondata-client` are welcome and must be added to
+`THIRD_PARTY_NOTICES.md`.
+
 ## Licensing
 
 MIT — see `LICENSE`. Portions of the protocol logic are ported from the
 MIT-licensed `ao-data/albiondata-client`; attribution and the required notice are
-in `THIRD_PARTY_NOTICES.md`. No code or assets are taken from the non-commercial
-AFM projects; they are referenced for behavior only.
+in `THIRD_PARTY_NOTICES.md`. All other protocol logic is original, written
+against captures of the public wire format.
 
 ## Further docs
 
 - `docs/PROTOCOL.md` — living spec of the capture and Photon/Protocol18 layers.
 - `docs/DEVIATIONS.md` — deliberate differences from the reference client.
+- `CONTRIBUTING.md` — build, test, and contribution guidelines.
 - `AGENTS.md` — contributor/agent conventions and verification commands.
