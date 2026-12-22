@@ -434,12 +434,30 @@ impl App {
                         ),
                     );
                     if datagrams > 0 && observations == 0 {
-                        let hint = if self.session.valid_location {
-                            "packets seen but no market data decoded yet — open a market or price history in Albion"
+                        if self.session.valid_location {
+                            ui.colored_label(
+                                waiting_color(),
+                                "packets seen but no market data decoded yet — open a market or price history in Albion",
+                            );
                         } else {
-                            "packets seen but the session location is unknown — type your city id (e.g. 4002) in Location override below (it applies immediately), or zone into a city once so the cluster change is seen"
-                        };
-                        ui.colored_label(waiting_color(), hint);
+                            ui.colored_label(
+                                waiting_color(),
+                                "session location unknown — set your city:",
+                            );
+                            for (city_id, city_name) in [
+                                ("4002", "Fort Sterling"),
+                                ("0007", "Thetford"),
+                                ("1002", "Lymhurst"),
+                                ("2004", "Bridgewatch"),
+                                ("3008", "Martlock"),
+                                ("3005", "Caerleon"),
+                            ] {
+                                if ui.button(format!("{city_name} ({city_id})")).clicked() {
+                                    self.location_override = city_id.to_string();
+                                    self.capture.set_location_override(Some(city_id.to_string()));
+                                }
+                            }
+                        }
                     } else if observations > 0 {
                         ui.colored_label(
                             egui::Color32::LIGHT_GREEN,

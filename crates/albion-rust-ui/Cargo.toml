@@ -27,6 +27,7 @@ live = [
     "dep:albion-rust-capture",
     "dep:albion-rust-photon",
     "dep:crossbeam-channel",
+    "dep:tracing",
     "albion-rust-capture/live",
 ]
 
@@ -40,3 +41,4 @@ albion-rust-store = { path = "../albion-rust-store", optional = true }
 albion-rust-upload = { path = "../albion-rust-upload", optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 eframe = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }

@@ -25,12 +25,26 @@ use crate::model::{
 use crate::state::SessionState;
 
 const DEFAULT_DEDUP_CAPACITY: usize = 512;
+const MAX_PENDING_SNAPSHOTS: usize = 32;
 
 /// Stateful dispatcher: owns session state and the in-memory dedup set.
 #[derive(Debug)]
 pub struct Dispatcher {
     state: SessionState,
     dedup: Deduplicator,
+    /// Market orders seen while the session location was still unknown. They are
+    /// re-attributed and emitted as soon as a location is learned (a `Join`, a
+    /// cluster change, or the operator's city override), so a capture started
+    /// mid-session does not silently discard the first market it sees.
+    pending: Vec<PendingOrders>,
+}
+
+/// A market snapshot that arrived before the session location was known.
+#[derive(Debug, Clone)]
+struct PendingOrders {
+    source: AuctionSource,
+    context: Option<crate::model::RequestContext>,
+    orders: Vec<MarketOrder>,
 }
 
 impl Default for Dispatcher {
@@ -45,6 +59,7 @@ impl Dispatcher {
         Self {
             state: SessionState::new(),
             dedup: Deduplicator::new(DEFAULT_DEDUP_CAPACITY),
+            pending: Vec::new(),
         }
     }
 
@@ -55,6 +70,13 @@ impl Dispatcher {
 
     pub fn state_mut(&mut self) -> &mut SessionState {
         &mut self.state
+    }
+
+    /// Pin the session location and emit any market orders deferred while the
+    /// location was unknown (used by the operator's city override).
+    pub fn pin_location(&mut self, location: &str) -> Vec<Observation> {
+        self.state.set_location(location);
+        self.flush_pending()
     }
 
     /// Drop per-session request contexts on a new Photon challenge/connection
@@ -100,19 +122,19 @@ impl Dispatcher {
                     self.state.reset_transient();
                     debug!("new session detected; cleared transient request contexts");
                 }
-                Vec::new()
+                self.flush_pending()
             }
             OP_GET_GAME_SERVER_BY_CLUSTER => {
                 self.state.apply_get_game_server_by_cluster(params);
-                Vec::new()
+                self.flush_pending()
             }
             OP_CHANGE_CLUSTER if !is_request => {
                 self.state.apply_cluster_location(params);
-                Vec::new()
+                self.flush_pending()
             }
             OP_CLUSTER_LOCATION => {
                 self.state.apply_cluster_location(params);
-                Vec::new()
+                self.flush_pending()
             }
             OP_AUCTION_GET_OFFERS | OP_AUCTION_GET_REQUESTS if is_request => {
                 self.state.record_context(params);
@@ -212,7 +234,11 @@ impl Dispatcher {
             }
         }
         if orders.is_empty() {
-            debug!("dropping market orders: no order resolved to a location");
+            if raw_orders.is_empty() {
+                return Vec::new();
+            }
+            debug!("deferring market orders: no order resolved to a location yet");
+            self.buffer_pending(source, context, raw_orders);
             return Vec::new();
         }
 
@@ -233,6 +259,79 @@ impl Dispatcher {
             snapshot_hash,
             orders,
         })]
+    }
+
+    /// Remember the orders of a location-less market response so they can be
+    /// attributed once a location is known.
+    fn buffer_pending(
+        &mut self,
+        source: AuctionSource,
+        context: Option<crate::model::RequestContext>,
+        raw_orders: &[String],
+    ) {
+        let mut orders = Vec::with_capacity(raw_orders.len());
+        for element in raw_orders {
+            if let Ok(order) = serde_json::from_str::<MarketOrder>(element) {
+                orders.push(order);
+            }
+        }
+        if orders.is_empty() {
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING_SNAPSHOTS {
+            self.pending.remove(0);
+        }
+        self.pending.push(PendingOrders {
+            source,
+            context,
+            orders,
+        });
+    }
+
+    /// Emit any buffered location-less snapshots now that a location is known.
+    fn flush_pending(&mut self) -> Vec<Observation> {
+        if !self.state.is_valid_location() || self.pending.is_empty() {
+            return Vec::new();
+        }
+        let session_location = self.state.location_id.clone();
+        let mut observations = Vec::new();
+        for pending in std::mem::take(&mut self.pending) {
+            let mut orders = pending.orders;
+            for order in &mut orders {
+                enrich_order(
+                    order,
+                    pending.source,
+                    pending.context.as_ref(),
+                    &session_location,
+                );
+                if order
+                    .location_id
+                    .as_deref()
+                    .is_some_and(|value| value.is_empty())
+                {
+                    order.location_id = Some(session_location.clone());
+                }
+            }
+            let snapshot_hash = snapshot_hash(pending.source, self.state.server_id, &orders);
+            if !self.dedup.observe(snapshot_hash.clone()) {
+                continue;
+            }
+            observations.push(Observation::MarketOrders(MarketOrdersObservation {
+                source: pending.source,
+                server_id: self.state.server_id,
+                location_id: session_location.clone(),
+                context: pending.context,
+                snapshot_hash,
+                orders,
+            }));
+        }
+        if !observations.is_empty() {
+            debug!(
+                snapshots = observations.len(),
+                "attributed deferred market orders once the location was known"
+            );
+        }
+        observations
     }
 
     fn market_histories(&mut self, params: &BTreeMap<u8, Value>) -> Vec<Observation> {
@@ -671,6 +770,69 @@ mod tests {
             ]),
         ));
         assert!(observations.is_empty());
+    }
+
+    #[test]
+    fn deferred_orders_are_emitted_once_location_is_known() {
+        let mut dispatcher = Dispatcher::new();
+        let orders = Value::StringArray(vec![
+            r#"{"Id":1,"ItemTypeId":"T4_SOUL","UnitPriceSilver":100,"Amount":5,"AuctionType":"offer"}"#
+                .to_string(),
+        ]);
+        // No session location yet: the market snapshot is deferred, not lost.
+        assert!(
+            dispatcher
+                .handle(&response(
+                    1,
+                    BTreeMap::from([
+                        (
+                            PARAM_OPERATION_CODE,
+                            Value::Int64(i64::from(OP_AUCTION_GET_OFFERS)),
+                        ),
+                        (0, orders.clone()),
+                    ]),
+                ))
+                .is_empty()
+        );
+
+        // A cluster change teaches the city; the deferred snapshot is emitted.
+        let observations = dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("4008".to_string())),
+            ]),
+        ));
+        assert_eq!(observations.len(), 1);
+        let Observation::MarketOrders(snapshot) = &observations[0] else {
+            panic!("expected market orders");
+        };
+        assert_eq!(snapshot.location_id, "4008");
+        assert_eq!(snapshot.orders.len(), 1);
+        assert_eq!(snapshot.orders[0].location_id(), "4008");
+
+        // The pinned override path flushes deferred snapshots the same way.
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_AUCTION_GET_OFFERS)),
+                ),
+                (0, orders),
+            ]),
+        ));
+        let observations = dispatcher.pin_location("4002");
+        assert_eq!(observations.len(), 1);
+        let Observation::MarketOrders(snapshot) = &observations[0] else {
+            panic!("expected market orders");
+        };
+        assert_eq!(snapshot.location_id, "4002");
+        assert_eq!(snapshot.orders[0].location_id(), "4002");
     }
 
     #[test]

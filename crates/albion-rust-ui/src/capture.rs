@@ -211,6 +211,7 @@ impl CaptureController {
 
     /// Launch capture (+ decode) threads. No-op if already running.
     pub fn start(&mut self) {
+        self.tick();
         if self.stop.is_some() {
             return;
         }
@@ -328,7 +329,8 @@ fn consume(
             &mut dispatcher,
             &location_override,
             &mut applied_override,
-            store.as_ref(),
+            store.as_mut(),
+            Some(&status),
         );
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(datagram) => {
@@ -339,8 +341,13 @@ fn consume(
                 );
                 let report = match parser.receive_packet(&datagram.payload) {
                     Ok(report) => report,
-                    Err(_) => {
+                    Err(error) => {
                         status.failed.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(
+                            %error,
+                            len = datagram.payload.len(),
+                            "live datagram failed to decode"
+                        );
                         continue;
                     }
                 };
@@ -423,7 +430,8 @@ fn apply_location_override(
     dispatcher: &mut albion_rust_albion::Dispatcher,
     shared: &Arc<Mutex<Option<String>>>,
     applied: &mut Option<String>,
-    store: Option<&Store>,
+    store: Option<&mut Store>,
+    status: Option<&CaptureStatus>,
 ) {
     let current = shared
         .lock()
@@ -433,9 +441,22 @@ fn apply_location_override(
         return;
     }
     if let Some(location) = current.as_deref() {
-        dispatcher.state_mut().seed(None, "", location);
+        let flushed = dispatcher.pin_location(location);
         if let Some(store) = store {
             let _ = store.set_meta("last_location", &dispatcher.state().location_id);
+            if !flushed.is_empty() {
+                let observed_at = unix_millis(SystemTime::now());
+                if let Ok(stored) = store.insert_observations(&flushed, observed_at)
+                    && stored > 0
+                    && let Some(status) = status
+                {
+                    status.records.fetch_add(stored as u64, Ordering::Relaxed);
+                    status.generation.fetch_add(1, Ordering::Relaxed);
+                    status
+                        .observations
+                        .fetch_add(flushed.len() as u64, Ordering::Relaxed);
+                }
+            }
         }
     }
     *applied = current;
@@ -467,18 +488,30 @@ mod tests {
 
     #[test]
     fn location_override_applies_live_and_persists() {
-        let store = Store::open_in_memory().expect("open store");
+        let mut store = Store::open_in_memory().expect("open store");
         let mut dispatcher = albion_rust_albion::Dispatcher::new();
         let shared = Arc::new(Mutex::new(None));
         let mut applied = None;
 
         // No override yet: nothing changes.
-        apply_location_override(&mut dispatcher, &shared, &mut applied, Some(&store));
+        apply_location_override(
+            &mut dispatcher,
+            &shared,
+            &mut applied,
+            Some(&mut store),
+            None,
+        );
         assert_eq!(dispatcher.state().location_id, "");
 
         // Setting the override pins the city immediately and writes it to meta.
         *shared.lock().unwrap() = Some("4002".to_string());
-        apply_location_override(&mut dispatcher, &shared, &mut applied, Some(&store));
+        apply_location_override(
+            &mut dispatcher,
+            &shared,
+            &mut applied,
+            Some(&mut store),
+            None,
+        );
         assert_eq!(dispatcher.state().location_id, "4002");
         assert!(dispatcher.state().is_valid_location());
         assert_eq!(
@@ -488,11 +521,23 @@ mod tests {
 
         // Changing it re-applies without a restart.
         *shared.lock().unwrap() = Some("3005".to_string());
-        apply_location_override(&mut dispatcher, &shared, &mut applied, Some(&store));
+        apply_location_override(
+            &mut dispatcher,
+            &shared,
+            &mut applied,
+            Some(&mut store),
+            None,
+        );
         assert_eq!(dispatcher.state().location_id, "3005");
 
         // An unchanged override is a no-op.
-        apply_location_override(&mut dispatcher, &shared, &mut applied, Some(&store));
+        apply_location_override(
+            &mut dispatcher,
+            &shared,
+            &mut applied,
+            Some(&mut store),
+            None,
+        );
         assert_eq!(dispatcher.state().location_id, "3005");
     }
 }

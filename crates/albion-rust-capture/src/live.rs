@@ -10,6 +10,7 @@ pub struct CaptureOptions {
     pub snapshot_len: i32,
     pub timeout_ms: i32,
     pub immediate_mode: bool,
+    pub promiscuous: bool,
 }
 
 impl CaptureOptions {
@@ -23,6 +24,7 @@ impl Default for CaptureOptions {
             snapshot_len: Self::DEFAULT_SNAPSHOT_LEN,
             timeout_ms: Self::DEFAULT_TIMEOUT_MS,
             immediate_mode: true,
+            promiscuous: true,
         }
     }
 }
@@ -124,7 +126,7 @@ mod backend {
             let resolved = crate::devices::resolve_device(Some(&self.device))?;
             let mut capture = pcap::Capture::from_device(resolved.name.as_str())
                 .map_err(CaptureError::Pcap)?
-                .promisc(true)
+                .promisc(self.options.promiscuous)
                 .snaplen(self.options.snapshot_len)
                 .timeout(self.options.timeout_ms)
                 .immediate_mode(self.options.immediate_mode)

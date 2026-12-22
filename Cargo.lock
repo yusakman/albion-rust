@@ -272,6 +272,7 @@ dependencies = [
  "albion-rust-upload",
  "crossbeam-channel",
  "eframe",
+ "tracing",
 ]
 
 [[package]]

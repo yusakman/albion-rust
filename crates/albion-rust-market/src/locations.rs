@@ -6,12 +6,22 @@
 //! AODP market ids (see the AODP API docs "Location IDs").
 
 /// Verified `(numeric id, canonical name)` pairs.
+///
+/// Both the **market** zone ids (the official AODP ids: `0007` Thetford Market,
+/// `4002` Fort Sterling Market, ...) and the **city** zone ids (`0000` Thetford,
+/// `4000` Fort Sterling, ...) resolve to the same city, because `opJoin` reports
+/// whichever zone the character is standing in.
 const CITY_IDS: &[(i64, &str)] = &[
     (7, "Thetford"),
+    (0, "Thetford"),
     (1002, "Lymhurst"),
+    (1000, "Lymhurst"),
     (2004, "Bridgewatch"),
+    (2000, "Bridgewatch"),
     (3008, "Martlock"),
+    (3004, "Martlock"),
     (4002, "Fort Sterling"),
+    (4000, "Fort Sterling"),
     (3005, "Caerleon"),
     (5003, "Brecilien"),
     (3003, "Black Market"),
@@ -60,6 +70,18 @@ mod tests {
         assert_eq!(city_name("4002-HellDen"), Some("Fort Sterling"));
         assert_eq!(city_name("5003"), Some("Brecilien"));
         assert_eq!(city_name("3005@2026"), Some("Caerleon"));
+    }
+
+    /// `opJoin` reports the *city* zone id (`0000`, `4000`, ...) or the market
+    /// zone id (`0007`, `4002`, ...); both must resolve to the same city so a
+    /// locally captured row merges with AODP's city-named quote.
+    #[test]
+    fn city_zone_ids_resolve_to_the_same_city_as_market_ids() {
+        assert_eq!(city_name("0000"), Some("Thetford"));
+        assert_eq!(city_name("4000"), Some("Fort Sterling"));
+        assert_eq!(city_name("1000"), Some("Lymhurst"));
+        assert_eq!(city_name("2000"), Some("Bridgewatch"));
+        assert_eq!(city_name("3004"), Some("Martlock"));
     }
 
     #[test]

@@ -431,6 +431,24 @@ impl Store {
             .unwrap_or(0)
     }
 
+    /// Re-label every order and history recorded under `from` to `to`.
+    ///
+    /// Used to repair rows captured while the session location was pinned to a
+    /// wrong id (e.g. a mistyped city override): those rows would otherwise
+    /// never merge with the AODP quote for the real city. Returns the number of
+    /// order rows changed.
+    pub fn relabel_location(&self, from: &str, to: &str) -> Result<usize> {
+        let orders = self.conn.execute(
+            "UPDATE observed_orders SET location_id = ?2 WHERE location_id = ?1",
+            params![from, to],
+        )?;
+        self.conn.execute(
+            "UPDATE observed_histories SET location_id = ?2 WHERE location_id = ?1",
+            params![from, to],
+        )?;
+        Ok(orders)
+    }
+
     /// Local price-history points for `albion_id`, newest bucket first.
     pub fn histories_for(&self, albion_id: i64) -> Result<Vec<StoredHistory>> {
         let mut statement = self.conn.prepare(
@@ -965,6 +983,26 @@ mod tests {
                 .latest_orders_scoped("T4_BAG", 1, 0)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn relabel_location_moves_rows_and_reports_count() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1000)
+            .unwrap();
+        assert_eq!(store.distinct_locations().unwrap(), vec!["3005"]);
+
+        let changed = store.relabel_location("3005", "0007").unwrap();
+        assert_eq!(changed, 2);
+        assert_eq!(store.distinct_locations().unwrap(), vec!["0007"]);
+        assert!(
+            store
+                .latest_orders_scoped("T4_BAG", 0, 0)
+                .unwrap()
+                .iter()
+                .all(|order| order.location_id == "0007")
         );
     }
 }
