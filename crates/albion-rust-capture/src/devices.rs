@@ -177,7 +177,7 @@ mod backend {
         if devices.is_empty() {
             return Err(CaptureError::NoDevices);
         }
-        match name {
+        match name.map(str::trim).filter(|name| !name.is_empty()) {
             Some(target) => devices
                 .into_iter()
                 .find(|d| d.name.eq_ignore_ascii_case(target))

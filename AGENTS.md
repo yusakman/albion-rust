@@ -15,6 +15,7 @@ Track A (read API).
 - `crates/albion-rust-albion` — dispatch, handlers, session state
 - `crates/albion-rust-store` — SQLite schema + queries
 - `crates/albion-rust-upload` — PoW solver, ingest HTTP, queue
+- `crates/albion-rust-ui` — egui/eframe desktop view (feature `ui`)
 - `crates/albion-rust-app` — binary `albion-rust`
 
 Read `PLAN.md` and `docs/PROTOCOL.md` before protocol work. AODP read API
@@ -39,6 +40,8 @@ cargo test --workspace
 cargo run -p albion-rust-app -- --help
 # desktop view (opt-in feature; compiles egui/eframe)
 cargo build -p albion-rust-app --features ui
+# self-capturing desktop app (ui + embedded live capture); Windows needs the Npcap SDK to link
+cargo build -p albion-rust-app --features desktop
 ```
 
 ## Live capture (Windows)
@@ -62,15 +65,26 @@ Without the SDK link step you get `LNK1181: cannot open input file 'wpcap.lib'`.
 Offline replay (`dump-packet <file.pcap>` / `replay <file.pcap>`) links no pcap
 lib and builds without Npcap, so it always works.
 
-### Known issue — live capture crashes on some Windows builds
+### Live capture crash on Rust >= 1.100 (fixed)
 
-On VBS/HVCI-enabled Windows 11 with Npcap 1.90, `capture` (and any call into
-`wpcap.dll` via the `pcap` crate 2.5.0) can fault with `0xc0000005`. The Windows
-crash record names `C:\WINDOWS\SYSTEM32\vertdll.dll` ("VSM enclave runtime DLL")
-as the faulting module, on both Wi-Fi and Loopback adapters, with promiscuous
-and immediate mode on or off. `devices` (enumeration) still works. This is an
-Npcap <-> `pcap`-crate FFI interaction, not app logic. Do **not** block on it:
-capture with the built-in `pktmon` instead.
+A binary linking the `pcap` crate 2.5.0 under Rust >= 1.100 used to fault with
+`0xc0000005` the first time a thread parked; the crash record named
+`C:\WINDOWS\SYSTEM32\vertdll.dll` ("VSM enclave runtime DLL"). This was **not**
+an Npcap fault: `pcap` 2.5.0 pulls in `windows-sys 0.36.1`, whose
+`windows_x86_64_msvc` import library lists `__imp_WaitOnAddress` under
+`vertdll.dll`, and Rust 1.100 changed std to bind `WaitOnAddress` through
+whichever import library lists it first (rust-lang/rust#165915). It hit any
+thread-parking binary that linked pcap (`capture`, and even the `ui` app).
+
+Fixed in `crates/albion-rust-capture/build.rs`: for Windows `live` builds it
+emits `cargo:rustc-link-lib=synchronization`, so the linker resolves the symbol
+from the Windows SDK's `synchronization.lib` instead of `vertdll.dll`. Verified
+on Rust 1.100.1 + Npcap 1.90: `capture` opens a real adapter and exits cleanly,
+and the `desktop` build launches without faulting.
+
+`pktmon` -> `dump-packet` remains a valid fallback for machines without the
+Npcap runtime or SDK (no admin-free alternative exists for passive UDP sniffing
+on Windows).
 
 ```powershell
 # Administrator shell; capture only Albion's UDP port.

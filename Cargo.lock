@@ -264,10 +264,13 @@ name = "albion-rust-ui"
 version = "0.1.0"
 dependencies = [
  "albion-rust-albion",
+ "albion-rust-capture",
  "albion-rust-core",
  "albion-rust-market",
+ "albion-rust-photon",
  "albion-rust-store",
  "albion-rust-upload",
+ "crossbeam-channel",
  "eframe",
 ]
 

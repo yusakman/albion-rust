@@ -17,8 +17,10 @@ workspace = true
 
 [features]
 default = []
-live = ["albion-rust-capture/live"]
+live = ["albion-rust-capture/live", "albion-rust-ui?/live"]
 ui = ["dep:albion-rust-ui", "albion-rust-ui/ui"]
+# Convenience: the self-capturing desktop app (build with `--features desktop`).
+desktop = ["ui", "live"]
 
 [dependencies]
 albion-rust-albion = { path = "../albion-rust-albion" }

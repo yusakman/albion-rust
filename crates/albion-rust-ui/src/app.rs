@@ -16,6 +16,9 @@ use albion_rust_store::{Store, StoredOrder};
 use albion_rust_upload::{Queue, QueueDiagnostics};
 use eframe::egui;
 
+#[cfg(feature = "live")]
+use crate::capture::CaptureController;
+
 /// Maximum rows fetched per poll.
 const SNAPSHOT_LIMIT: i64 = 1000;
 
@@ -26,6 +29,10 @@ pub struct UiOptions {
     pub db_path: PathBuf,
     /// How often to re-query the store.
     pub poll_interval: Duration,
+    /// Capture device for the embedded `live` pipeline (blank = auto-select).
+    pub device: String,
+    /// BPF capture filter for the embedded `live` pipeline.
+    pub filter: String,
 }
 
 /// Open the desktop window. Blocks until the window is closed.
@@ -130,10 +137,15 @@ struct App {
     queue_diag: Option<QueueDiagnostics>,
     best: BestPanel,
     error: Option<String>,
+    #[cfg(feature = "live")]
+    capture: CaptureController,
 }
 
 impl App {
     fn new(options: UiOptions) -> Self {
+        #[cfg(feature = "live")]
+        let capture =
+            CaptureController::new(options.device, options.filter, options.db_path.clone());
         let mut app = Self {
             store: Store::open(&options.db_path).ok(),
             queue: Queue::open(&options.db_path).ok(),
@@ -152,6 +164,8 @@ impl App {
             queue_diag: None,
             best: BestPanel::new(),
             error: None,
+            #[cfg(feature = "live")]
+            capture,
         };
         app.refresh();
         app
@@ -216,6 +230,8 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_best_fetch();
+        #[cfg(feature = "live")]
+        self.capture.tick();
         if self.dirty || self.last_poll.elapsed() >= self.poll_interval {
             self.dirty = false;
             self.refresh();
@@ -260,11 +276,35 @@ impl App {
                 if self.active_tab == Tab::Live && ui.button("Refresh").clicked() {
                     self.dirty = true;
                 }
+                #[cfg(feature = "live")]
+                self.capture_controls(ui);
             });
         });
         if let Some(error) = self.error.as_deref() {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
+    }
+
+    #[cfg(feature = "live")]
+    fn capture_controls(&mut self, ui: &mut egui::Ui) {
+        if self.capture.is_running() {
+            if ui.button("Stop capture").clicked() {
+                self.capture.stop();
+            }
+        } else if ui.button("Start capture").clicked() {
+            self.capture.start();
+        }
+        let status = self.capture.status();
+        let label = if self.capture.is_running() {
+            format!(
+                "capturing  ·  datagrams {}  ·  obs {}",
+                status.datagrams(),
+                status.observations()
+            )
+        } else {
+            "capture idle".to_string()
+        };
+        ui.label(label);
     }
 
     fn poll_best_fetch(&mut self) {
@@ -465,6 +505,32 @@ impl App {
         ui.label(format!("gold points: {}", self.counts.gold));
         if let Some(price) = self.gold_latest {
             ui.label(format!("gold: {}", format_silver(price)));
+        }
+
+        #[cfg(feature = "live")]
+        {
+            ui.separator();
+            ui.heading("Live capture");
+            let device = self.capture.device();
+            ui.label(format!(
+                "device: {}",
+                if device.is_empty() { "(auto)" } else { device }
+            ));
+            ui.label(format!(
+                "state: {}",
+                if self.capture.is_running() {
+                    "capturing"
+                } else {
+                    "idle"
+                }
+            ));
+            let status = self.capture.status();
+            ui.label(format!("datagrams: {}", status.datagrams()));
+            ui.label(format!("frames: {}", status.frames()));
+            ui.label(format!("observations: {}", status.observations()));
+            if let Some(error) = self.capture.last_error() {
+                ui.colored_label(egui::Color32::LIGHT_RED, error);
+            }
         }
 
         ui.separator();

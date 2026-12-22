@@ -182,7 +182,8 @@ enum Command {
         #[arg(long)]
         json: Option<PathBuf>,
     },
-    /// Open the local-first desktop view (reads the local DB only).
+    /// Open the local-first desktop view (reads the local DB only; built with
+    /// `live`, the window can also start capture in-process).
     #[cfg(feature = "ui")]
     Ui {
         /// SQLite database path (defaults to the app data directory).
@@ -304,7 +305,7 @@ fn main() -> anyhow::Result<()> {
             json.as_deref(),
         )?,
         #[cfg(feature = "ui")]
-        Command::Ui { db, poll_seconds } => run_ui(db.as_deref(), poll_seconds)?,
+        Command::Ui { db, poll_seconds } => run_ui(&config, db.as_deref(), poll_seconds)?,
         Command::SelfCheck => self_check(),
     }
     Ok(())
@@ -1147,7 +1148,7 @@ fn run_upload(
 }
 
 #[cfg(feature = "ui")]
-fn run_ui(db: Option<&Path>, poll_seconds: u64) -> anyhow::Result<()> {
+fn run_ui(config: &Config, db: Option<&Path>, poll_seconds: u64) -> anyhow::Result<()> {
     let path = match db {
         Some(path) => path.to_path_buf(),
         None => paths::default_db_path().context("determine database path")?,
@@ -1155,6 +1156,8 @@ fn run_ui(db: Option<&Path>, poll_seconds: u64) -> anyhow::Result<()> {
     albion_rust_ui::run(albion_rust_ui::UiOptions {
         db_path: path,
         poll_interval: Duration::from_secs(poll_seconds.max(1)),
+        device: config.capture.device.clone().unwrap_or_default(),
+        filter: config.capture.filter.clone(),
     })
     .map_err(|error| anyhow::anyhow!("desktop view failed: {error}"))
 }

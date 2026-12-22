@@ -21,11 +21,22 @@ ui = [
     "dep:albion-rust-store",
     "dep:albion-rust-upload",
 ]
+# Embedded live capture inside the desktop process (capture -> decode -> store).
+# Requires `ui` (the shell) and the capture crate's `live` backend.
+live = [
+    "dep:albion-rust-capture",
+    "dep:albion-rust-photon",
+    "dep:crossbeam-channel",
+    "albion-rust-capture/live",
+]
 
 [dependencies]
 albion-rust-albion = { path = "../albion-rust-albion", optional = true }
+albion-rust-capture = { path = "../albion-rust-capture", optional = true }
 albion-rust-core = { path = "../albion-rust-core" }
 albion-rust-market = { path = "../albion-rust-market", optional = true }
+albion-rust-photon = { path = "../albion-rust-photon", optional = true }
 albion-rust-store = { path = "../albion-rust-store", optional = true }
 albion-rust-upload = { path = "../albion-rust-upload", optional = true }
+crossbeam-channel = { workspace = true, optional = true }
 eframe = { workspace = true, optional = true }

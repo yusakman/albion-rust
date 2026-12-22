@@ -7,8 +7,14 @@
 #[cfg(feature = "ui")]
 mod app;
 
+#[cfg(all(feature = "ui", feature = "live"))]
+mod capture;
+
 #[cfg(feature = "ui")]
 pub use app::{UiOptions, run};
+
+#[cfg(all(feature = "ui", feature = "live"))]
+pub use capture::{CaptureController, CaptureStatus};
 
 /// Marker used by `albion-rust-app`'s `self-check`.
 pub fn self_check() {

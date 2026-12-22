@@ -185,6 +185,25 @@ latest gold price. The `ui` feature is opt-in so the default
 `cargo test --workspace` stays light; the shell lives in the `albion-rust-ui`
 crate.
 
+### Self-capturing mode (no terminal, one process)
+
+Build with the `desktop` feature (`ui` + `live`) and the window gains a
+**Start capture / Stop capture** button that runs the whole pipeline —
+live capture → Photon/Protocol18 decode → local SQLite store — inside the app
+itself, the same way the AFM/AODP clients work. This is the intended way for
+non-developers to use it:
+
+```sh
+cargo build -p albion-rust-app --features desktop
+cargo run   -p albion-rust-app --features desktop -- ui
+# then click "Start capture" with Albion running
+```
+
+Capture and decoding run on background threads and never touch the network or
+the UI thread; the view keeps polling the same store. Requires the Npcap runtime
+on Windows (SDK only needed to build). When built without `live`, the button is
+absent and the view stays read-only.
+
 ## Best price across cities
 
 Finds where to place a buy order, where to buy instantly, and where to sell an
@@ -232,9 +251,13 @@ the SDK are separate downloads). Point the linker at the SDK:
 . .\scripts\setup-npcap-env.ps1 -SdkRoot C:\npcap-sdk-1.15
 ```
 
-On VBS/HVCI-enabled Windows 11 with Npcap 1.90, reading from `wpcap.dll` can
-fault with `0xc0000005` (an Npcap ↔ `pcap`-crate FFI issue, not app logic). In
-that case, record with the built-in `pktmon` and decode offline:
+A binary linking the `pcap` crate 2.5.0 under Rust >= 1.100 used to fault with
+`0xc0000005` the first time a thread parked (crash record named `vertdll.dll`).
+That was a `windows-sys 0.36.1` import-library issue (rust-lang/rust#165915), not
+an Npcap fault, and is **fixed**: `crates/albion-rust-capture/build.rs` links the
+Windows SDK's `synchronization.lib` so `WaitOnAddress` binds to the correct DLL.
+As a fallback on machines without the Npcap runtime or SDK, record with the
+built-in `pktmon` and decode offline:
 
 ```powershell
 # Administrator shell
