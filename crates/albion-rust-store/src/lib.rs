@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -58,6 +58,16 @@ pub struct StoredGold {
     pub timestamp: i64,
     pub price: i64,
     pub observed_at: i64,
+}
+
+/// A saved price-checker item identity (per server, item, quality, enchant).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Favorite {
+    pub server_id: i64,
+    pub item_type_id: String,
+    pub quality_level: i64,
+    pub enchantment_level: i64,
+    pub created_at: i64,
 }
 
 /// A cached AODP `/stats/prices` row (prices in **silver**).
@@ -180,6 +190,15 @@ impl Store {
                 buy_price_max_date  TEXT,
                 fetched_at          INTEGER NOT NULL,
                 PRIMARY KEY (server_id, item_type_id, quality_level, location_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS price_favorites (
+                server_id         INTEGER NOT NULL,
+                item_type_id      TEXT    NOT NULL,
+                quality_level     INTEGER NOT NULL,
+                enchantment_level INTEGER NOT NULL,
+                created_at        INTEGER NOT NULL,
+                PRIMARY KEY (server_id, item_type_id, quality_level, enchantment_level)
             );
             "#,
         )?;
@@ -615,6 +634,156 @@ impl Store {
         }
         Ok(orders)
     }
+
+    /// Distinct item ids in the local store matching an optional name substring
+    /// (case-insensitive `LIKE`), an optional tier and an optional enchantment.
+    ///
+    /// Tier is matched against the `T<n>_` prefix of the item id, so `Some(4)`
+    /// keeps `T4_SOUL` but not `T5_SOUL`.
+    pub fn search_item_ids(
+        &self,
+        item_query: Option<&str>,
+        tier: Option<i64>,
+        enchantment_level: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<String>> {
+        let item_pattern = item_query.map(like_pattern);
+        let tier_pattern = tier.map(|tier| format!("T{tier}\\_%"));
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT item_type_id FROM observed_orders
+             WHERE (?1 IS NULL OR item_type_id LIKE ?1 ESCAPE '\\')
+               AND (?2 IS NULL OR item_type_id LIKE ?2 ESCAPE '\\')
+               AND (?3 IS NULL OR enchantment_level = ?3)
+             ORDER BY item_type_id
+             LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![item_pattern, tier_pattern, enchantment_level, limit],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    /// Latest order per order id for one item id, optionally narrowed to a
+    /// quality and/or enchantment, across all locations.
+    pub fn latest_orders_for_item(
+        &self,
+        item_type_id: &str,
+        quality_level: Option<i64>,
+        enchantment_level: Option<i64>,
+    ) -> Result<Vec<StoredOrder>> {
+        let mut statement = self.conn.prepare(
+            "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
+                    enchantment_level, unit_price_silver, amount, auction_type, expires,
+                    source, observed_at
+             FROM observed_orders o
+             WHERE o.item_type_id = ?1
+               AND (?2 IS NULL OR o.quality_level = ?2)
+               AND (?3 IS NULL OR o.enchantment_level = ?3)
+               AND o.observed_at = (
+                   SELECT MAX(i.observed_at) FROM observed_orders i
+                   WHERE i.order_id = o.order_id
+                     AND i.server_id = o.server_id
+                     AND i.item_type_id = o.item_type_id
+               )
+             ORDER BY o.location_id ASC, o.unit_price_silver ASC",
+        )?;
+        let rows = statement.query_map(
+            params![item_type_id, quality_level, enchantment_level],
+            map_order_row,
+        )?;
+        let mut orders = Vec::new();
+        for row in rows {
+            orders.push(row?);
+        }
+        Ok(orders)
+    }
+
+    /// Save a price-checker favorite (idempotent).
+    pub fn add_favorite(
+        &self,
+        server_id: i64,
+        item_type_id: &str,
+        quality_level: i64,
+        enchantment_level: i64,
+        created_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO price_favorites (
+                server_id, item_type_id, quality_level, enchantment_level, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                server_id,
+                item_type_id,
+                quality_level,
+                enchantment_level,
+                created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a price-checker favorite.
+    pub fn remove_favorite(
+        &self,
+        server_id: i64,
+        item_type_id: &str,
+        quality_level: i64,
+        enchantment_level: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM price_favorites
+             WHERE server_id = ?1 AND item_type_id = ?2
+               AND quality_level = ?3 AND enchantment_level = ?4",
+            params![server_id, item_type_id, quality_level, enchantment_level],
+        )?;
+        Ok(())
+    }
+
+    /// All price-checker favorites, newest first.
+    pub fn favorites(&self) -> Result<Vec<Favorite>> {
+        let mut statement = self.conn.prepare(
+            "SELECT server_id, item_type_id, quality_level, enchantment_level, created_at
+             FROM price_favorites
+             ORDER BY created_at DESC, item_type_id ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(Favorite {
+                server_id: row.get(0)?,
+                item_type_id: row.get(1)?,
+                quality_level: row.get(2)?,
+                enchantment_level: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut favorites = Vec::new();
+        for row in rows {
+            favorites.push(row?);
+        }
+        Ok(favorites)
+    }
+
+    /// Whether an item identity is already a favorite.
+    pub fn is_favorite(
+        &self,
+        server_id: i64,
+        item_type_id: &str,
+        quality_level: i64,
+        enchantment_level: i64,
+    ) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM price_favorites
+             WHERE server_id = ?1 AND item_type_id = ?2
+               AND quality_level = ?3 AND enchantment_level = ?4",
+            params![server_id, item_type_id, quality_level, enchantment_level],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
 }
 
 /// Marker used by `albion-rust-app`'s `self-check`.
@@ -1004,5 +1173,62 @@ mod tests {
                 .iter()
                 .all(|order| order.location_id == "0007")
         );
+    }
+
+    #[test]
+    fn search_and_fetch_orders_for_item() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1000)
+            .unwrap();
+        assert_eq!(
+            store.search_item_ids(None, None, None, 100).unwrap(),
+            vec!["T4_BAG".to_string()]
+        );
+        assert_eq!(
+            store.search_item_ids(Some("BAG"), None, None, 100).unwrap(),
+            vec!["T4_BAG".to_string()]
+        );
+        assert_eq!(
+            store
+                .search_item_ids(Some("BAG"), Some(4), None, 100)
+                .unwrap(),
+            vec!["T4_BAG".to_string()]
+        );
+        // Tier 5 has no captured rows.
+        assert!(
+            store
+                .search_item_ids(None, Some(5), None, 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_item_ids(Some("NOPE"), None, None, 100)
+                .unwrap()
+                .is_empty()
+        );
+
+        let orders = store.latest_orders_for_item("T4_BAG", None, None).unwrap();
+        assert_eq!(orders.len(), 2);
+    }
+
+    #[test]
+    fn favorites_round_trip() {
+        let store = Store::open_in_memory().expect("open");
+        assert!(store.favorites().unwrap().is_empty());
+        assert!(!store.is_favorite(2, "T4_SOUL", 1, 0).unwrap());
+
+        store.add_favorite(2, "T4_SOUL", 1, 0, 1_000).unwrap();
+        // Idempotent.
+        store.add_favorite(2, "T4_SOUL", 1, 0, 2_000).unwrap();
+        assert!(store.is_favorite(2, "T4_SOUL", 1, 0).unwrap());
+        let favorites = store.favorites().unwrap();
+        assert_eq!(favorites.len(), 1);
+        assert_eq!(favorites[0].item_type_id, "T4_SOUL");
+        assert_eq!(favorites[0].quality_level, 1);
+
+        store.remove_favorite(2, "T4_SOUL", 1, 0).unwrap();
+        assert!(store.favorites().unwrap().is_empty());
     }
 }

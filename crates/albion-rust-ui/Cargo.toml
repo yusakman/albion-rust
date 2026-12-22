@@ -20,6 +20,9 @@ ui = [
     "dep:albion-rust-market",
     "dep:albion-rust-store",
     "dep:albion-rust-upload",
+    "dep:image",
+    "dep:reqwest",
+    "dep:serde_json",
 ]
 # Embedded live capture inside the desktop process (capture -> decode -> store).
 # Requires `ui` (the shell) and the capture crate's `live` backend.
@@ -41,4 +44,7 @@ albion-rust-store = { path = "../albion-rust-store", optional = true }
 albion-rust-upload = { path = "../albion-rust-upload", optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 eframe = { workspace = true, optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+reqwest = { workspace = true, features = ["blocking"], optional = true }
+serde_json = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }

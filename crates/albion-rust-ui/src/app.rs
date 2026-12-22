@@ -1,7 +1,9 @@
 //! egui/eframe desktop shell (feature `ui`).
 //!
 //! Reads only from the local SQLite store and polls it on an interval, so the
-//! view never touches the network and never blocks capture.
+//! view never blocks capture. The one exception is item icons, which are
+//! fetched from Albion's render endpoint on a background thread and cached on
+//! disk (see [`crate::icons`]); market data itself never touches the network.
 
 use std::path::PathBuf;
 #[cfg(feature = "live")]
@@ -12,14 +14,17 @@ use std::time::{Duration, Instant};
 use albion_rust_core::ServerId;
 use albion_rust_core::clock::unix_millis;
 use albion_rust_market::{
-    Board, BoardQuery, DEFAULT_CITIES, PriceSource, TaxConfig, build_board, format_share,
+    Board, BoardQuery, DEFAULT_CITIES, PriceRow, PriceSource, TaxConfig, build_board, format_share,
+    price_check,
 };
-use albion_rust_store::{Store, StoredOrder};
+use albion_rust_store::{Favorite, Store, StoredOrder};
 use albion_rust_upload::{Queue, QueueDiagnostics};
 use eframe::egui;
 
 #[cfg(feature = "live")]
 use crate::capture::{CaptureController, CapturedItem};
+use crate::icons::{IconCache, icon_cell};
+use crate::names::NameCache;
 
 /// Maximum rows fetched per poll.
 const SNAPSHOT_LIMIT: i64 = 1000;
@@ -71,8 +76,9 @@ struct Counts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
     #[default]
-    Live,
+    Price,
     Best,
+    Live,
 }
 
 type FetchResult = Result<(Board, Option<String>), String>;
@@ -128,6 +134,124 @@ impl BestPanel {
     }
 }
 
+/// Sortable columns for the price-checker city table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PriceSort {
+    #[default]
+    Item,
+    City,
+    Quality,
+    Enchant,
+    Sell,
+    Buy,
+}
+
+impl PriceSort {
+    fn header(self) -> &'static str {
+        match self {
+            Self::Item => "NAME",
+            Self::City => "CITY",
+            Self::Quality => "Q",
+            Self::Enchant => "EN",
+            Self::Sell => "SELL ORDER",
+            Self::Buy => "BUY ORDER",
+        }
+    }
+}
+
+/// A saved item plus its current best cross-city sell/buy, refreshed each poll.
+#[derive(Debug, Clone)]
+struct FavoriteView {
+    favorite: Favorite,
+    best_sell: Option<(String, i64)>,
+    best_buy: Option<(String, i64)>,
+}
+
+/// Price-checker state: the search filters, the selected item and its per-city
+/// best sell/buy rows. Everything is read from the local store.
+#[derive(Debug)]
+struct PricePanel {
+    query: String,
+    tier: Option<i64>,
+    enchant: Option<i64>,
+    quality: Option<i64>,
+    results: Vec<String>,
+    selected: Option<String>,
+    rows: Vec<PriceRow>,
+    sort: PriceSort,
+    descending: bool,
+    favorites: Vec<FavoriteView>,
+}
+
+impl PricePanel {
+    fn new() -> Self {
+        Self {
+            query: String::new(),
+            tier: None,
+            enchant: None,
+            quality: None,
+            results: Vec::new(),
+            selected: None,
+            rows: Vec::new(),
+            sort: PriceSort::Sell,
+            descending: false,
+            favorites: Vec::new(),
+        }
+    }
+}
+
+/// `(value, label)` options for the tier / enchant / quality pickers.
+const TIER_OPTIONS: &[(Option<i64>, &str)] = &[
+    (None, "Any"),
+    (Some(2), "T2"),
+    (Some(3), "T3"),
+    (Some(4), "T4"),
+    (Some(5), "T5"),
+    (Some(6), "T6"),
+    (Some(7), "T7"),
+    (Some(8), "T8"),
+];
+const ENCHANT_OPTIONS: &[(Option<i64>, &str)] = &[
+    (None, "Any"),
+    (Some(0), "E0"),
+    (Some(1), "E1"),
+    (Some(2), "E2"),
+    (Some(3), "E3"),
+    (Some(4), "E4"),
+];
+const QUALITY_OPTIONS: &[(Option<i64>, &str)] = &[
+    (None, "Any"),
+    (Some(1), "Q1"),
+    (Some(2), "Q2"),
+    (Some(3), "Q3"),
+    (Some(4), "Q4"),
+    (Some(5), "Q5"),
+];
+
+/// Render an `Option<i64>` picker; returns true when the value changed.
+fn option_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    value: &mut Option<i64>,
+    options: &[(Option<i64>, &str)],
+) -> bool {
+    let selected_text = options
+        .iter()
+        .find(|(candidate, _)| candidate == value)
+        .map_or("Any", |(_, label)| *label);
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected_text)
+        .show_ui(ui, |ui| {
+            for (candidate, label) in options {
+                if ui.selectable_value(value, *candidate, *label).clicked() {
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
 #[derive(Debug)]
 struct App {
     store: Option<Store>,
@@ -146,6 +270,9 @@ struct App {
     gold_latest: Option<i64>,
     queue_diag: Option<QueueDiagnostics>,
     best: BestPanel,
+    price: PricePanel,
+    icons: IconCache,
+    names: NameCache,
     error: Option<String>,
     /// Operator-pinned market location used when a live session has not yet
     /// seen a `Join`/cluster change (e.g. capture started mid-game).
@@ -172,7 +299,7 @@ impl App {
             poll_interval: options.poll_interval,
             last_poll: Instant::now() - options.poll_interval,
             dirty: false,
-            active_tab: Tab::Live,
+            active_tab: Tab::Price,
             item_query: String::new(),
             location_filter: None,
             orders: Vec::new(),
@@ -182,6 +309,9 @@ impl App {
             gold_latest: None,
             queue_diag: None,
             best: BestPanel::new(),
+            price: PricePanel::new(),
+            icons: IconCache::new(),
+            names: NameCache::new(),
             error: None,
             #[cfg(feature = "live")]
             location_override: String::new(),
@@ -263,6 +393,60 @@ impl App {
         if let Some(queue) = self.queue.as_ref() {
             self.queue_diag = queue.diagnostics().ok();
         }
+
+        self.refresh_price();
+    }
+
+    /// Re-run the price-checker search + row aggregation from the local store.
+    /// Cheap (indexed by item), so it runs on every poll to keep the table and
+    /// the favorites list live as new captures land.
+    fn refresh_price(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let query = self.price.query.trim();
+        let name = (!query.is_empty()).then_some(query);
+        self.price.results = store
+            .search_item_ids(name, self.price.tier, self.price.enchant, 200)
+            .unwrap_or_default();
+
+        if self.price.selected.is_none() {
+            self.price.selected = self.price.results.first().cloned();
+        }
+        self.price.rows = match self.price.selected.as_deref() {
+            Some(item) => {
+                price_check(store, item, self.price.quality, self.price.enchant).unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+
+        self.price.favorites = store
+            .favorites()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|favorite| {
+                let rows = price_check(
+                    store,
+                    &favorite.item_type_id,
+                    Some(favorite.quality_level),
+                    Some(favorite.enchantment_level),
+                )
+                .unwrap_or_default();
+                let best_sell = rows
+                    .iter()
+                    .filter_map(|row| row.sell_price.map(|price| (row.city.clone(), price)))
+                    .min_by_key(|(_, price)| *price);
+                let best_buy = rows
+                    .iter()
+                    .filter_map(|row| row.buy_price.map(|price| (row.city.clone(), price)))
+                    .max_by_key(|(_, price)| *price);
+                FavoriteView {
+                    favorite,
+                    best_sell,
+                    best_buy,
+                }
+            })
+            .collect();
     }
 
     /// Auto-refresh the Best-price board when live mode is on and either the
@@ -302,6 +486,8 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.icons.poll(ui.ctx());
+        self.names.poll(ui.ctx());
         self.poll_best_fetch();
         #[cfg(feature = "live")]
         {
@@ -329,10 +515,12 @@ impl eframe::App for App {
             .show(ui, |ui| match self.active_tab {
                 Tab::Live => self.side_panel(ui),
                 Tab::Best => self.best_form(ui),
+                Tab::Price => self.price_form(ui),
             });
         egui::CentralPanel::default().show(ui, |ui| match self.active_tab {
             Tab::Live => self.snapshot_table(ui),
             Tab::Best => self.best_results(ui),
+            Tab::Price => self.price_results(ui),
         });
     }
 }
@@ -342,8 +530,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading("Albion Rust");
             ui.separator();
-            ui.selectable_value(&mut self.active_tab, Tab::Live, "Live");
+            ui.selectable_value(&mut self.active_tab, Tab::Price, "Price checker");
             ui.selectable_value(&mut self.active_tab, Tab::Best, "Best price");
+            ui.selectable_value(&mut self.active_tab, Tab::Live, "Live");
             ui.separator();
             ui.label(format!(
                 "server: {}   character: {}   location: {} {}",
@@ -357,7 +546,7 @@ impl App {
                 }
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.active_tab == Tab::Live && ui.button("Refresh").clicked() {
+                if ui.button("Refresh").clicked() {
                     self.dirty = true;
                 }
             });
@@ -638,7 +827,16 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Best price").strong());
+            let item = self.best.item.trim().to_string();
+            self.item_icon(ui, &item, self.best.quality, self.best.enchant);
+            let name = self.item_name(&item);
+            let heading = if name.is_empty() {
+                "Best price".to_string()
+            } else {
+                name
+            };
+            ui.label(egui::RichText::new(heading).strong())
+                .on_hover_text(item.as_str());
             if !self.best.share.is_empty() && ui.button("Copy for chat").clicked() {
                 ui.ctx().copy_text(self.best.share.clone());
             }
@@ -652,6 +850,297 @@ impl App {
                         .selectable(true),
                 );
             });
+    }
+
+    fn price_form(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Price checker");
+        ui.label("Item name or id contains");
+        if ui.text_edit_singleline(&mut self.price.query).changed() {
+            self.price.selected = None;
+            self.dirty = true;
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Tier");
+            if option_combo(ui, "price_tier", &mut self.price.tier, TIER_OPTIONS) {
+                self.price.selected = None;
+                self.dirty = true;
+            }
+            ui.label("Enchant");
+            if option_combo(
+                ui,
+                "price_enchant",
+                &mut self.price.enchant,
+                ENCHANT_OPTIONS,
+            ) {
+                self.price.selected = None;
+                self.dirty = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Quality");
+            if option_combo(
+                ui,
+                "price_quality",
+                &mut self.price.quality,
+                QUALITY_OPTIONS,
+            ) {
+                self.dirty = true;
+            }
+        });
+        ui.add_space(6.0);
+
+        if let Some(item) = self.price.selected.clone() {
+            let key = (
+                self.server_numeric(),
+                item.clone(),
+                self.price.quality.unwrap_or(-1),
+                self.price.enchant.unwrap_or(-1),
+            );
+            let is_favorite = self
+                .store
+                .as_ref()
+                .and_then(|store| store.is_favorite(key.0, &key.1, key.2, key.3).ok())
+                .unwrap_or(false);
+            let label = if is_favorite {
+                "\u{2605} Saved — click to remove"
+            } else {
+                "\u{2606} Save to favorites"
+            };
+            if ui.button(label).clicked()
+                && let Some(store) = self.store.as_ref()
+            {
+                if is_favorite {
+                    let _ = store.remove_favorite(key.0, &key.1, key.2, key.3);
+                } else {
+                    let now = unix_millis(std::time::SystemTime::now());
+                    let _ = store.add_favorite(key.0, &key.1, key.2, key.3, now);
+                }
+                self.dirty = true;
+            }
+        }
+
+        ui.separator();
+        ui.label(format!("{} matching item(s)", self.price.results.len()));
+        let mut clicked = None;
+        egui::ScrollArea::vertical()
+            .id_salt("price_results")
+            .max_height(160.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for item in self.price.results.clone() {
+                    let selected = self.price.selected.as_deref() == Some(item.as_str());
+                    ui.horizontal(|ui| {
+                        self.item_icon(
+                            ui,
+                            &item,
+                            self.price.quality.unwrap_or(1),
+                            self.price.enchant.unwrap_or(0),
+                        );
+                        let label = self.item_name(&item);
+                        if ui
+                            .selectable_label(selected, label)
+                            .on_hover_text(item.as_str())
+                            .clicked()
+                        {
+                            clicked = Some(item);
+                        }
+                    });
+                }
+            });
+        if clicked.is_some() {
+            self.price.selected = clicked;
+            self.dirty = true;
+        }
+
+        ui.separator();
+        ui.heading("Favorites");
+        if self.price.favorites.is_empty() {
+            ui.label(egui::RichText::new("none yet — search an item and Save").weak());
+        }
+        let mut remove = None;
+        let mut select = None;
+        for view in self.price.favorites.clone() {
+            let favorite = view.favorite;
+            ui.horizontal(|ui| {
+                if ui.small_button("\u{2715}").clicked() {
+                    remove = Some(favorite.clone());
+                }
+                if ui
+                    .selectable_label(
+                        self.price.selected.as_deref() == Some(favorite.item_type_id.as_str()),
+                        self.item_name(&favorite.item_type_id),
+                    )
+                    .on_hover_text(favorite.item_type_id.as_str())
+                    .clicked()
+                {
+                    select = Some(favorite.clone());
+                }
+            });
+            let sell = view.best_sell.as_ref().map_or_else(
+                || "-".to_string(),
+                |(city, price)| format!("{city} {}", silver_text(*price)),
+            );
+            let buy = view.best_buy.as_ref().map_or_else(
+                || "-".to_string(),
+                |(city, price)| format!("{city} {}", silver_text(*price)),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "  sell {sell} \u{00b7} buy {buy} \u{00b7} {}",
+                    favorite_label(&favorite)
+                ))
+                .weak(),
+            );
+        }
+        if let Some(favorite) = remove
+            && let Some(store) = self.store.as_ref()
+        {
+            let _ = store.remove_favorite(
+                favorite.server_id,
+                &favorite.item_type_id,
+                favorite.quality_level,
+                favorite.enchantment_level,
+            );
+            self.dirty = true;
+        }
+        if let Some(favorite) = select {
+            self.price.selected = Some(favorite.item_type_id.clone());
+            self.price.quality = (favorite.quality_level >= 0).then_some(favorite.quality_level);
+            self.price.enchant =
+                (favorite.enchantment_level >= 0).then_some(favorite.enchantment_level);
+            self.dirty = true;
+        }
+    }
+
+    /// Draw an item icon into a fixed-size cell using the background cache.
+    fn item_icon(&mut self, ui: &mut egui::Ui, item: &str, quality: i64, enchant: i64) {
+        let texture = self.icons.texture(&self.ctx, item, quality, enchant);
+        icon_cell(ui, texture.as_ref());
+    }
+
+    /// Human-readable name for an item id, falling back to the id until it
+    /// resolves (see [`crate::names`]).
+    fn item_name(&mut self, item: &str) -> String {
+        self.names.name(&self.ctx, item)
+    }
+
+    fn price_results(&mut self, ui: &mut egui::Ui) {
+        let Some(item) = self.price.selected.clone() else {
+            ui.label("Search an item on the left to see its per-city sell and buy orders.");
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("{item} — city coverage")).strong());
+            ui.label(egui::RichText::new(format!("{} row(s)", self.price.rows.len())).weak());
+        });
+        ui.separator();
+
+        let rows = self.sorted_price_rows();
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("price_rows")
+                    .striped(true)
+                    .num_columns(9)
+                    .spacing([14.0, 4.0])
+                    .min_col_width(60.0)
+                    .show(ui, |ui| {
+                        ui.label("");
+                        sort_header(
+                            ui,
+                            PriceSort::Item,
+                            &mut self.price.sort,
+                            &mut self.price.descending,
+                        );
+                        sort_header(
+                            ui,
+                            PriceSort::City,
+                            &mut self.price.sort,
+                            &mut self.price.descending,
+                        );
+                        sort_header(
+                            ui,
+                            PriceSort::Quality,
+                            &mut self.price.sort,
+                            &mut self.price.descending,
+                        );
+                        sort_header(
+                            ui,
+                            PriceSort::Enchant,
+                            &mut self.price.sort,
+                            &mut self.price.descending,
+                        );
+                        sort_header(
+                            ui,
+                            PriceSort::Sell,
+                            &mut self.price.sort,
+                            &mut self.price.descending,
+                        );
+                        ui.label(egui::RichText::new("AMOUNT").strong());
+                        sort_header(
+                            ui,
+                            PriceSort::Buy,
+                            &mut self.price.sort,
+                            &mut self.price.descending,
+                        );
+                        ui.label(egui::RichText::new("AMOUNT").strong());
+                        ui.end_row();
+
+                        for row in &rows {
+                            self.item_icon(
+                                ui,
+                                &row.item_type_id,
+                                row.quality_level,
+                                row.enchantment_level,
+                            );
+                            let name = self.item_name(&row.item_type_id);
+                            ui.label(name).on_hover_text(row.item_type_id.as_str());
+                            ui.label(row.city.as_str())
+                                .on_hover_text(format!("id {}", row.location_id));
+                            ui.label(row.quality_level.to_string());
+                            ui.label(row.enchantment_level.to_string());
+                            ui.label(silver_opt(row.sell_price));
+                            ui.label(row.sell_amount.to_string());
+                            ui.label(silver_opt(row.buy_price));
+                            ui.label(row.buy_amount.to_string());
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    /// Rows for the selected item, ordered by the active sort column.
+    fn sorted_price_rows(&self) -> Vec<PriceRow> {
+        let mut rows = self.price.rows.clone();
+        let descending = self.price.descending;
+        rows.sort_by(|a, b| {
+            let ordering = match self.price.sort {
+                PriceSort::Item => a.item_type_id.cmp(&b.item_type_id),
+                PriceSort::City => a.city.cmp(&b.city),
+                PriceSort::Quality => a.quality_level.cmp(&b.quality_level),
+                PriceSort::Enchant => a.enchantment_level.cmp(&b.enchantment_level),
+                PriceSort::Sell => a
+                    .sell_price
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.sell_price.unwrap_or(i64::MAX)),
+                PriceSort::Buy => a
+                    .buy_price
+                    .unwrap_or(i64::MIN)
+                    .cmp(&b.buy_price.unwrap_or(i64::MIN)),
+            };
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
+        rows
+    }
+
+    /// Numeric server id for the current session (0 when unknown).
+    fn server_numeric(&self) -> i64 {
+        ServerId::parse_key(&self.session.server).map_or(0, |server| i64::from(server.numeric()))
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
@@ -822,6 +1311,65 @@ fn format_silver(raw: i64) -> String {
         format!("{}", raw / 10_000)
     } else {
         format!("{:.2}", raw as f64 / 10_000.0)
+    }
+}
+
+/// Group an already-in-silver value with thousands separators.
+fn silver_text(value: i64) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    if value < 0 {
+        format!("-{grouped}")
+    } else {
+        grouped
+    }
+}
+
+/// A silver price or `-` when the side has no orders.
+fn silver_opt(value: Option<i64>) -> String {
+    value.map_or_else(|| "-".to_string(), silver_text)
+}
+
+/// Compact `Q.. E..` label for a saved favorite (sentinels mean "any").
+fn favorite_label(favorite: &Favorite) -> String {
+    let quality = if favorite.quality_level >= 0 {
+        format!("Q{}", favorite.quality_level)
+    } else {
+        "Q*".to_string()
+    };
+    let enchant = if favorite.enchantment_level >= 0 {
+        format!("E{}", favorite.enchantment_level)
+    } else {
+        "E*".to_string()
+    };
+    format!("{quality} {enchant}")
+}
+
+/// A clickable, sort-aware grid header.
+fn sort_header(ui: &mut egui::Ui, sort: PriceSort, active: &mut PriceSort, descending: &mut bool) {
+    let marker = if *active == sort {
+        if *descending {
+            " \u{25bc}"
+        } else {
+            " \u{25b2}"
+        }
+    } else {
+        ""
+    };
+    let text = egui::RichText::new(format!("{}{marker}", sort.header())).strong();
+    if ui.selectable_label(*active == sort, text).clicked() {
+        if *active == sort {
+            *descending = !*descending;
+        } else {
+            *active = sort;
+            *descending = false;
+        }
     }
 }
 

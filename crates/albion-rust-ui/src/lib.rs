@@ -1,11 +1,19 @@
 //! Local-first desktop view for Albion Rust.
 //!
 //! The UI reads **only** from the local SQLite store (never the network) and
-//! polls it on an interval, so it can never block capture. All the eframe/egui
-//! code lives behind the `ui` feature to keep the default workspace build light.
+//! polls it on an interval, so it can never block capture. Item icons are the
+//! one exception: they are fetched from Albion's render endpoint on a
+//! background thread and cached on disk. All the eframe/egui code lives behind
+//! the `ui` feature to keep the default workspace build light.
 
 #[cfg(feature = "ui")]
 mod app;
+
+#[cfg(feature = "ui")]
+mod icons;
+
+#[cfg(feature = "ui")]
+mod names;
 
 #[cfg(all(feature = "ui", feature = "live"))]
 mod capture;

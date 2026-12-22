@@ -10,6 +10,7 @@ pub mod board;
 pub mod build;
 pub mod format;
 pub mod locations;
+pub mod price_check;
 pub mod source;
 
 pub use analyze::{CityPrice, Flip, Recommendation, analyze};
@@ -19,6 +20,7 @@ pub use build::{
 };
 pub use format::format_share;
 pub use locations::{city_name, city_or_raw};
+pub use price_check::{PriceRow, price_check};
 pub use source::{local_quotes, quotes_from_cached, quotes_from_prices, wire_to_silver};
 
 /// The five royal cities plus Brecilien, the default comparison set.
