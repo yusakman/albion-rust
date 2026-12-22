@@ -37,6 +37,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p albion-rust-app -- --help
+# desktop view (opt-in feature; compiles egui/eframe)
+cargo build -p albion-rust-app --features ui
 ```
 
 ## Live capture (Windows)

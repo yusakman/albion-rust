@@ -22,7 +22,9 @@ real capture.
 - The AODP ingest path (proof-of-work + `/pow/{topic}` POST) is implemented and
   was validated against AODP once. It is **disabled by default** — see
   [Uploads](#uploads-are-off-by-default).
-- Not yet started: a desktop UI and the AODP read API (history/charts/analytics).
+- Not yet started: the AODP read API (history/charts/analytics).
+- A local-first **desktop view** (egui/eframe) is available behind the `ui`
+  feature and reads only the local store — see [Desktop view](#desktop-view).
 
 See `docs/PROTOCOL.md` for what has been reverse-engineered and
 `docs/DEVIATIONS.md` for where behavior intentionally differs from the MIT
@@ -106,6 +108,7 @@ albion-rust servers                     # resolved endpoints for each server
 albion-rust config                      # print the effective configuration
 albion-rust path                        # print the default config path
 albion-rust upload <file.pcap>          # enqueue (and, if enabled, send) observations
+albion-rust ui [--db PATH] [--poll-seconds N]   # desktop view (built with --features ui)
 ```
 
 Most read commands accept `--db <path>` (defaults to the app data directory) and
@@ -160,6 +163,25 @@ not need new POST clients, so this project is personal-use first. `albion-rust
 upload <pcap>` with defaults enqueues observations into the local queue and
 leaves it undrained — nothing leaves your machine. A UI toggle to opt in is
 planned for later.
+
+## Desktop view
+
+A local-first **egui/eframe** window that reads **only** the local SQLite store
+and polls it on an interval — it never touches the network and never blocks
+capture. Build once with the `ui` feature (pulls in eframe), then run:
+
+```sh
+cargo run -p albion-rust-app --features ui -- ui
+# point at a specific database or change the poll interval:
+cargo run -p albion-rust-app --features ui -- ui --db .\test.db --poll-seconds 2
+```
+
+It shows the latest-order snapshot per item/location (with a staleness age and
+color badge), item-id and location filters, session state (server, character,
+location, valid market), local store counts, upload-queue counters, and the
+latest gold price. The `ui` feature is opt-in so the default
+`cargo test --workspace` stays light; the shell lives in the `albion-rust-ui`
+crate.
 
 ## Live capture on Windows
 

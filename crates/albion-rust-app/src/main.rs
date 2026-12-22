@@ -137,6 +137,16 @@ enum Command {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Open the local-first desktop view (reads the local DB only).
+    #[cfg(feature = "ui")]
+    Ui {
+        /// SQLite database path (defaults to the app data directory).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Seconds between store polls.
+        #[arg(long, default_value_t = 1)]
+        poll_seconds: u64,
+    },
     #[command(hide = true)]
     SelfCheck,
 }
@@ -216,6 +226,8 @@ fn main() -> anyhow::Result<()> {
             count,
             json.as_deref(),
         )?,
+        #[cfg(feature = "ui")]
+        Command::Ui { db, poll_seconds } => run_ui(db.as_deref(), poll_seconds)?,
         Command::SelfCheck => self_check(),
     }
     Ok(())
@@ -941,6 +953,19 @@ fn run_upload(
     Ok(())
 }
 
+#[cfg(feature = "ui")]
+fn run_ui(db: Option<&Path>, poll_seconds: u64) -> anyhow::Result<()> {
+    let path = match db {
+        Some(path) => path.to_path_buf(),
+        None => paths::default_db_path().context("determine database path")?,
+    };
+    albion_rust_ui::run(albion_rust_ui::UiOptions {
+        db_path: path,
+        poll_interval: Duration::from_secs(poll_seconds.max(1)),
+    })
+    .map_err(|error| anyhow::anyhow!("desktop view failed: {error}"))
+}
+
 fn check_golden(expected_path: &Path, actual: &[String]) -> anyhow::Result<()> {
     let raw = std::fs::read_to_string(expected_path)
         .with_context(|| format!("read golden {}", expected_path.display()))?;
@@ -1020,6 +1045,8 @@ fn self_check() {
     albion_rust_albion::self_check();
     albion_rust_store::self_check();
     albion_rust_upload::self_check();
+    #[cfg(feature = "ui")]
+    albion_rust_ui::self_check();
     println!("ok");
 }
 

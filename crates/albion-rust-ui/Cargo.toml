@@ -1,0 +1,29 @@
+[package]
+name = "albion-rust-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Local-first desktop view for Albion Rust (egui/eframe)"
+
+[lints]
+workspace = true
+
+[features]
+# The egui/eframe desktop shell. Off by default so `cargo test --workspace`
+# stays light; enable with `--features ui` (or via the app's `ui` feature).
+ui = [
+    "dep:eframe",
+    "dep:albion-rust-albion",
+    "dep:albion-rust-store",
+    "dep:albion-rust-upload",
+]
+
+[dependencies]
+albion-rust-albion = { path = "../albion-rust-albion", optional = true }
+albion-rust-core = { path = "../albion-rust-core" }
+albion-rust-store = { path = "../albion-rust-store", optional = true }
+albion-rust-upload = { path = "../albion-rust-upload", optional = true }
+eframe = { workspace = true, optional = true }

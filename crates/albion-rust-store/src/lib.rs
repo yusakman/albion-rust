@@ -326,27 +326,65 @@ impl Store {
                )
              ORDER BY o.unit_price_silver ASC, o.order_id ASC",
         )?;
-        let rows = statement.query_map(params![item_type_id, location], |row| {
-            Ok(StoredOrder {
-                order_id: row.get(0)?,
-                item_type_id: row.get(1)?,
-                item_group_type_id: row.get(2)?,
-                location_id: row.get(3)?,
-                quality_level: row.get(4)?,
-                enchantment_level: row.get(5)?,
-                unit_price_silver: row.get(6)?,
-                amount: row.get(7)?,
-                auction_type: row.get(8)?,
-                expires: row.get(9)?,
-                source: row.get(10)?,
-                observed_at: row.get(11)?,
-            })
-        })?;
+        let rows = statement.query_map(params![item_type_id, location], map_order_row)?;
         let mut orders = Vec::new();
         for row in rows {
             orders.push(row?);
         }
         Ok(orders)
+    }
+
+    /// Latest order per `(server, order_id, item)` across all items, with
+    /// optional case-insensitive `LIKE` substring filters, for the desktop view.
+    ///
+    /// Newest observations first, so the snapshot reads top-down.
+    pub fn latest_orders_filtered(
+        &self,
+        item_query: Option<&str>,
+        location_query: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<StoredOrder>> {
+        let item_pattern = item_query.map(like_pattern);
+        let location_pattern = location_query.map(like_pattern);
+        let mut statement = self.conn.prepare(
+            "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
+                    enchantment_level, unit_price_silver, amount, auction_type, expires,
+                    source, observed_at
+             FROM observed_orders o
+             WHERE (?1 IS NULL OR o.item_type_id LIKE ?1 ESCAPE '\\')
+               AND (?2 IS NULL OR o.location_id LIKE ?2 ESCAPE '\\')
+               AND o.observed_at = (
+                   SELECT MAX(i.observed_at) FROM observed_orders i
+                   WHERE i.order_id = o.order_id
+                     AND i.server_id = o.server_id
+                     AND i.item_type_id = o.item_type_id
+               )
+             ORDER BY o.observed_at DESC, o.item_type_id ASC, o.location_id ASC,
+                      o.unit_price_silver ASC, o.order_id ASC
+             LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![item_pattern, location_pattern, limit],
+            map_order_row,
+        )?;
+        let mut orders = Vec::new();
+        for row in rows {
+            orders.push(row?);
+        }
+        Ok(orders)
+    }
+
+    /// Distinct location ids seen in observed orders, for filter pickers.
+    pub fn distinct_locations(&self) -> Result<Vec<String>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT DISTINCT location_id FROM observed_orders ORDER BY location_id")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut locations = Vec::new();
+        for row in rows {
+            locations.push(row?);
+        }
+        Ok(locations)
     }
 
     #[must_use]
@@ -428,6 +466,37 @@ pub fn self_check() {
 
 fn count_market_orders(observations: &[Observation]) -> usize {
     observations.iter().map(Observation::record_count).sum()
+}
+
+fn map_order_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredOrder> {
+    Ok(StoredOrder {
+        order_id: row.get(0)?,
+        item_type_id: row.get(1)?,
+        item_group_type_id: row.get(2)?,
+        location_id: row.get(3)?,
+        quality_level: row.get(4)?,
+        enchantment_level: row.get(5)?,
+        unit_price_silver: row.get(6)?,
+        amount: row.get(7)?,
+        auction_type: row.get(8)?,
+        expires: row.get(9)?,
+        source: row.get(10)?,
+        observed_at: row.get(11)?,
+    })
+}
+
+/// Wrap `query` in `%…%` and escape SQL `LIKE` metacharacters (`\`, `%`, `_`).
+fn like_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len() + 2);
+    pattern.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
 }
 
 #[cfg(test)]
@@ -622,5 +691,66 @@ mod tests {
             store.get_meta("last_location").unwrap().as_deref(),
             Some("3005")
         );
+    }
+
+    #[test]
+    fn filtered_latest_orders_support_item_and_location_search() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1000)
+            .unwrap();
+        let mut other = sample(AuctionSource::Offers, "h2");
+        let Observation::MarketOrders(snapshot) = &mut other else {
+            panic!("expected market orders");
+        };
+        snapshot.orders[0].item_type_id = "T5_BAG".to_string();
+        snapshot.orders[0].location_id = Some("4002".to_string());
+        snapshot.orders.truncate(1);
+        store.insert_observations(&[other], 2000).unwrap();
+
+        assert_eq!(
+            store.latest_orders_filtered(None, None, 100).unwrap().len(),
+            3
+        );
+        assert_eq!(
+            store
+                .latest_orders_filtered(Some("T4"), None, 100)
+                .unwrap()
+                .len(),
+            2
+        );
+        let fort = store
+            .latest_orders_filtered(None, Some("4002"), 100)
+            .unwrap();
+        assert_eq!(fort.len(), 1);
+        assert_eq!(fort[0].item_type_id, "T5_BAG");
+        assert!(
+            store
+                .latest_orders_filtered(Some("NOPE"), None, 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.latest_orders_filtered(None, None, 1).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn distinct_locations_lists_observed_markets() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1000)
+            .unwrap();
+        assert_eq!(
+            store.distinct_locations().unwrap(),
+            vec!["3005".to_string()]
+        );
+    }
+
+    #[test]
+    fn like_pattern_escapes_wildcards() {
+        assert_eq!(like_pattern("abc"), "%abc%");
+        assert_eq!(like_pattern("a%b_c\\d"), "%a\\%b\\_c\\\\d%");
     }
 }

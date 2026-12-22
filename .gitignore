@@ -18,7 +18,7 @@
 
 # Planning and session-handoff docs (kept local, not published)
 /PLAN.md
-/docs/TEST_PLAN.md
+/docs/TEST_PLAN*.md
 /docs/NEXT_SESSION_*.md
 
 # Editor / OS cruft
