@@ -46,6 +46,12 @@ pub struct BoardQuery {
     pub endpoint: Option<String>,
     /// Cache freshness window.
     pub max_age: Duration,
+    /// Local observations older than this are ignored (zero disables the cap).
+    ///
+    /// Market orders are re-seen every time a city's market is opened, so a
+    /// row whose newest observation is older than this was almost certainly
+    /// delisted or bought since — showing it would present a stale price.
+    pub max_local_age: Duration,
     /// Ignore the cache read (fresh data is still written back).
     pub no_cache: bool,
     pub timeout: Duration,
@@ -69,12 +75,23 @@ pub fn build_board(
 }
 
 /// Build a board using an already-open store.
+///
+/// The query may address the item either as its base id (`T6_X`) with an
+/// explicit `enchantment_level`, or as the enchanted id captured rows use
+/// (`T6_X@3`). Both legs are resolved from the base id so AODP and local data
+/// always refer to the same item.
 pub fn build_board_with_store(
     store: &Store,
     query: &BoardQuery,
     now: i64,
 ) -> Result<BuiltBoard, MarketError> {
-    let aodp_id = crate::enchanted_id(&query.item_type_id, query.enchantment_level);
+    let (base_id, inline_enchant) = crate::split_enchanted_id(&query.item_type_id);
+    let enchantment_level = if query.enchantment_level > 0 {
+        query.enchantment_level
+    } else {
+        inline_enchant.unwrap_or(query.enchantment_level)
+    };
+    let aodp_id = crate::enchanted_id(base_id, enchantment_level);
 
     let mut warning = None;
     let mut aodp_quotes = Vec::new();
@@ -88,12 +105,15 @@ pub fn build_board_with_store(
     }
 
     let local = if query.source != PriceSource::Aodp {
+        let min_observed_at = (query.max_local_age > Duration::ZERO)
+            .then(|| now - query.max_local_age.as_millis() as i64);
         local_quotes(
             store,
-            &query.item_type_id,
+            base_id,
             query.quality_level,
-            query.enchantment_level,
+            enchantment_level,
             &query.cities,
+            min_observed_at,
         )?
     } else {
         Vec::new()
@@ -101,27 +121,27 @@ pub fn build_board_with_store(
 
     let board = match query.source {
         PriceSource::Aodp => Board::from_quotes(
-            query.item_type_id.clone(),
+            base_id,
             query.quality_level,
-            query.enchantment_level,
+            enchantment_level,
             query.server,
             BoardSource::Aodp,
             now,
             aodp_quotes,
         ),
         PriceSource::Local => Board::from_quotes(
-            query.item_type_id.clone(),
+            base_id,
             query.quality_level,
-            query.enchantment_level,
+            enchantment_level,
             query.server,
             BoardSource::Local,
             now,
             local,
         ),
         PriceSource::Auto => Board::merge(
-            query.item_type_id.clone(),
+            base_id,
             query.quality_level,
-            query.enchantment_level,
+            enchantment_level,
             query.server,
             now,
             aodp_quotes,
@@ -200,6 +220,77 @@ mod tests {
     }
 
     #[test]
+    fn local_board_compares_only_the_requested_quality() {
+        let mut store = Store::open_in_memory().expect("open");
+        let mut orders = Vec::new();
+        for (id, city, quality, price) in [
+            (1, "0007", Some(1), 900_000),
+            (2, "4002", Some(1), 950_000),
+            (3, "0007", Some(4), 400_000),
+            (4, "4002", Some(4), 420_000),
+        ] {
+            orders.push(MarketOrder {
+                id,
+                item_type_id: "T4_SOUL".to_string(),
+                location_id: Some(city.to_string()),
+                quality_level: quality,
+                enchantment_level: Some(0),
+                unit_price_silver: price,
+                amount: 1,
+                auction_type: "offer".to_string(),
+                ..Default::default()
+            });
+        }
+        store
+            .insert_observations(
+                &[Observation::MarketOrders(MarketOrdersObservation {
+                    source: AuctionSource::Offers,
+                    server_id: None,
+                    location_id: "0007".to_string(),
+                    context: None,
+                    snapshot_hash: "h".to_string(),
+                    orders,
+                })],
+                1_000,
+            )
+            .unwrap();
+
+        let query = |quality_level| BoardQuery {
+            server: ServerId::Asia,
+            item_type_id: "T4_SOUL".to_string(),
+            quality_level,
+            enchantment_level: 0,
+            cities: Vec::new(),
+            source: PriceSource::Local,
+            endpoint: None,
+            max_age: Duration::from_secs(600),
+            max_local_age: Duration::ZERO,
+            no_cache: false,
+            timeout: Duration::from_secs(5),
+        };
+        let excellent = build_board_with_store(&store, &query(4), 2_000).expect("build");
+        assert_eq!(excellent.board.quotes.len(), 2);
+        assert!(
+            excellent
+                .board
+                .quotes
+                .iter()
+                .all(|entry| entry.quote.cheapest_ask == Some(40)
+                    || entry.quote.cheapest_ask == Some(42))
+        );
+        let normal = build_board_with_store(&store, &query(1), 2_000).expect("build");
+        assert_eq!(normal.board.quotes.len(), 2);
+        assert!(
+            normal
+                .board
+                .quotes
+                .iter()
+                .all(|entry| entry.quote.cheapest_ask == Some(90)
+                    || entry.quote.cheapest_ask == Some(95))
+        );
+    }
+
+    #[test]
     fn local_source_skips_aodp_and_merges_nothing() {
         let mut store = Store::open_in_memory().expect("open");
         store
@@ -225,6 +316,7 @@ mod tests {
             source: PriceSource::Local,
             endpoint: None,
             max_age: Duration::from_secs(600),
+            max_local_age: Duration::ZERO,
             no_cache: false,
             timeout: Duration::from_secs(5),
         };
@@ -242,5 +334,117 @@ mod tests {
                 cheapest_ask_at: Some(1_000),
             }
         );
+    }
+
+    /// A board query for the local-only path, with an explicit staleness cap.
+    fn local_query(item_type_id: &str, quality_level: i64, enchantment_level: i64) -> BoardQuery {
+        BoardQuery {
+            server: ServerId::Asia,
+            item_type_id: item_type_id.to_string(),
+            quality_level,
+            enchantment_level,
+            cities: Vec::new(),
+            source: PriceSource::Local,
+            endpoint: None,
+            max_age: Duration::from_secs(600),
+            max_local_age: Duration::from_secs(12 * 60 * 60),
+            no_cache: false,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Capture stores enchanted orders under `<base>@N`; a query that addresses
+    /// the item as `<base>` plus a separate enchantment level must find them.
+    #[test]
+    fn base_item_id_with_enchant_level_resolves_captured_rows() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(
+                &[Observation::MarketOrders(MarketOrdersObservation {
+                    source: AuctionSource::Offers,
+                    server_id: None,
+                    location_id: "4002".to_string(),
+                    context: None,
+                    snapshot_hash: "h".to_string(),
+                    orders: vec![MarketOrder {
+                        id: 1,
+                        item_type_id: "T6_CAPEITEM_MORGANA@3".to_string(),
+                        location_id: Some("4002".to_string()),
+                        quality_level: Some(4),
+                        enchantment_level: Some(3),
+                        unit_price_silver: 9_000_000,
+                        amount: 1,
+                        auction_type: "offer".to_string(),
+                        ..Default::default()
+                    }],
+                })],
+                1_000,
+            )
+            .unwrap();
+
+        let built =
+            build_board_with_store(&store, &local_query("T6_CAPEITEM_MORGANA", 4, 3), 2_000)
+                .expect("build");
+        assert_eq!(built.board.quotes.len(), 1);
+        assert_eq!(built.board.quotes[0].city, "Fort Sterling");
+        assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(900));
+        // The board identity is the base id plus the resolved enchantment.
+        assert_eq!(built.board.item_type_id, "T6_CAPEITEM_MORGANA");
+        assert_eq!(built.board.enchantment_level, 3);
+
+        // Passing the enchanted id directly also works.
+        let built =
+            build_board_with_store(&store, &local_query("T6_CAPEITEM_MORGANA@3", 4, 0), 2_000)
+                .expect("build");
+        assert_eq!(built.board.quotes.len(), 1);
+        assert_eq!(built.board.enchantment_level, 3);
+    }
+
+    /// A stale observation (older than `max_local_age`) must not be shown as a
+    /// live price: capture keeps the first `observed_at` of a repeated snapshot,
+    /// so a delisted order would otherwise stay the cheapest forever.
+    #[test]
+    fn stale_local_observations_are_dropped() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(
+                &[Observation::MarketOrders(MarketOrdersObservation {
+                    source: AuctionSource::Offers,
+                    server_id: None,
+                    location_id: "0007".to_string(),
+                    context: None,
+                    snapshot_hash: "old".to_string(),
+                    orders: vec![order(1, "0007", "offer", 910_000)],
+                })],
+                100_000,
+            )
+            .unwrap();
+        store
+            .insert_observations(
+                &[Observation::MarketOrders(MarketOrdersObservation {
+                    source: AuctionSource::Offers,
+                    server_id: None,
+                    location_id: "0007".to_string(),
+                    context: None,
+                    snapshot_hash: "new".to_string(),
+                    orders: vec![order(2, "0007", "offer", 950_000)],
+                })],
+                200_000,
+            )
+            .unwrap();
+
+        // 12h after the first row but still inside the window for the second: the
+        // old cheap offer is stale, the new one is not.
+        let now = 100_000 + 12 * 60 * 60 * 1000 + 1;
+        let built =
+            build_board_with_store(&store, &local_query("T4_SOUL", 0, 0), now).expect("build");
+        assert_eq!(built.board.quotes.len(), 1);
+        assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(95));
+
+        // With the cap disabled, the stale cheap offer wins again.
+        let mut query = local_query("T4_SOUL", 0, 0);
+        query.max_local_age = Duration::ZERO;
+        let built = build_board_with_store(&store, &query, now).expect("build");
+        assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(91));
     }
 }

@@ -70,12 +70,18 @@ pub fn quotes_from_cached(records: &[AodpPriceRecord], cities: &[String]) -> Vec
 /// `ask` is the cheapest `offer` (listing) and `bid` the highest `request`
 /// (buy order) per location. Location ids are mapped to city names; unknown ids
 /// keep their raw value. When `cities` is non-empty, only those names are kept.
+///
+/// `min_observed_at` drops observations older than that cutoff (unix millis):
+/// capture keeps the first `observed_at` of a repeated snapshot, so a delisted
+/// order would otherwise stay the cheapest forever. Pass `None` to keep
+/// everything.
 pub fn local_quotes(
     store: &Store,
     item_type_id: &str,
     quality_level: i64,
     enchantment_level: i64,
     cities: &[String],
+    min_observed_at: Option<i64>,
 ) -> Result<Vec<CityQuote>, StoreError> {
     use std::collections::BTreeMap;
 
@@ -88,6 +94,9 @@ pub fn local_quotes(
     let orders = store.latest_orders_scoped(item_type_id, quality_level, enchantment_level)?;
     let mut by_city: BTreeMap<String, Sides> = BTreeMap::new();
     for order in orders {
+        if min_observed_at.is_some_and(|cutoff| order.observed_at < cutoff) {
+            continue;
+        }
         let city = city_or_raw(&order.location_id);
         if !cities.is_empty() && !cities.iter().any(|c| c == &city) {
             continue;
@@ -239,7 +248,7 @@ mod tests {
             ],
         });
         store.insert_observations(&[observation], 1_000).unwrap();
-        let quotes = local_quotes(&store, "T4_SOUL", 0, 0, &[]).unwrap();
+        let quotes = local_quotes(&store, "T4_SOUL", 0, 0, &[], None).unwrap();
         assert_eq!(quotes.len(), 1);
         assert_eq!(quotes[0].city, "Thetford");
         assert_eq!(quotes[0].quote.cheapest_ask, Some(91));

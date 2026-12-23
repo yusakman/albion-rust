@@ -183,6 +183,11 @@ Most read commands accept `--db <path>` (defaults to the app data directory) and
 `--json`. `dump-packet` can also write observations into a DB with `--db`, and
 `--check`/`--canonical` support golden-diff testing.
 
+Item ids are accepted either as the base id (`T6_CAPEITEM_MORGANA`) or with the
+`@N` enchantment suffix capture stores (`T6_CAPEITEM_MORGANA@3`); `best` takes
+the base id plus `--enchant`, `orders` takes either plus `--enchant` for the
+base form.
+
 Live capture is behind the `live` cargo feature:
 
 ```sh
@@ -201,7 +206,7 @@ back to a default.
 server = "east"            # west | east | europe
 
 [capture]
-device = ""                # empty = first suitable device
+device = ""                # empty = auto-select (default-route adapter)
 filter = "udp port 5056"
 
 [upload]
@@ -297,6 +302,15 @@ This is a known, documented behavior (not a decode fault): the app logs
 `dropping market orders: no order resolved to a location` on each dropped
 snapshot. See `docs/PROTOCOL.md` §7.
 
+### "Packets 0" (auto-select chose the wrong adapter)
+
+With `device = ""` the app auto-selects a capture adapter. It prefers the
+interface that owns the IPv4 default route, so a VPN, Hyper-V/WSL virtual
+switch or other extra adapter no longer shadows the physical one. If your game
+traffic uses a different route, pin it explicitly: run `albion-rust devices`
+and set `[capture] device` to the adapter name in `config.toml`. The status
+panel shows the resolved adapter next to `device:` when auto-select is active.
+
 ## Best price across cities
 
 Finds where to place a buy order, where to buy instantly, and where to sell an
@@ -330,9 +344,24 @@ Brecilien | 67 | 66 | 2h
 `--premium` uses 4% sales tax (omit it for free-to-play's 8%); both include the
 2.5% setup fee. **Verify the tax rates against the current game build.** Default
 cities are the five royal cities plus Brecilien; the UI `Best price` tab offers
-the same with a **Copy for chat** button. AODP responses are cached in the store
+the same with a **Copy for chat** button.
+
+The Best-price comparison is always scoped to one exact item identity —
+`(item, quality, enchantment)`. Quality 1..5 means Normal / Good / Outstanding
+/ Excellent / Masterpiece, so a T6 Morgana Cape E3 Excellent board only
+compares Excellent listings across cities and never mixes tiers. The UI
+`Best price` tab uses the same item search as the price checker (name/id
+substring plus tier/enchant/quality pickers), so you pick the item by name
+instead of typing its id. AODP responses are cached in the store
 (`--max-age` seconds, `--no-cache` to bypass) and echoed with a warning if the
 read API is unreachable (falls back to local data).
+
+Local observations older than `--max-local-age` seconds (default 12h, `0` keeps
+everything) are ignored, because capture stores the first observation time of a
+repeated snapshot: a listing that was bought or delisted would otherwise stay
+the cheapest forever and show as a stale `23h` row. Prices are re-seen whenever
+a city's market is opened, so a stale city simply drops out of the table (or
+falls back to AODP) until it is visited again.
 
 ## Live capture on Windows
 

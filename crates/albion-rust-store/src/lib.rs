@@ -362,17 +362,24 @@ impl Store {
 
     /// Latest order for each order id for `item_type_id`, optionally filtered by
     /// location, sorted by ascending unit price.
+    ///
+    /// Accepts both the bare item id (`T6_X`) and the enchanted form stored for
+    /// captured orders (`T6_X@3`); see [`item_match_pattern`].
     pub fn latest_orders(
         &self,
         item_type_id: &str,
         location: Option<&str>,
     ) -> Result<Vec<StoredOrder>> {
+        let base = split_enchanted(item_type_id).0;
+        let pattern = item_match_pattern(item_type_id);
         let mut statement = self.conn.prepare(
             "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
                     enchantment_level, unit_price_silver, amount, auction_type, expires,
                     source, observed_at
              FROM observed_orders o
-             WHERE o.item_type_id = ?1
+             WHERE (o.item_type_id = ?1
+                    OR o.item_type_id = ?3
+                    OR o.item_type_id LIKE ?4 ESCAPE '\\')
                AND (?2 IS NULL OR o.location_id = ?2)
                AND o.observed_at = (
                    SELECT MAX(i.observed_at) FROM observed_orders i
@@ -382,7 +389,10 @@ impl Store {
                )
              ORDER BY o.unit_price_silver ASC, o.order_id ASC",
         )?;
-        let rows = statement.query_map(params![item_type_id, location], map_order_row)?;
+        let rows = statement.query_map(
+            params![base, location, item_type_id, pattern],
+            map_order_row,
+        )?;
         let mut orders = Vec::new();
         for row in rows {
             orders.push(row?);
@@ -608,12 +618,16 @@ impl Store {
         quality_level: i64,
         enchantment_level: i64,
     ) -> Result<Vec<StoredOrder>> {
+        let base = split_enchanted(item_type_id).0;
+        let pattern = item_match_pattern(item_type_id);
         let mut statement = self.conn.prepare(
             "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
                     enchantment_level, unit_price_silver, amount, auction_type, expires,
                     source, observed_at
              FROM observed_orders o
-             WHERE o.item_type_id = ?1
+             WHERE (o.item_type_id = ?1
+                    OR o.item_type_id = ?4
+                    OR o.item_type_id LIKE ?5 ESCAPE '\\')
                AND o.quality_level = ?2
                AND o.enchantment_level = ?3
                AND o.observed_at = (
@@ -625,7 +639,13 @@ impl Store {
              ORDER BY o.location_id ASC, o.unit_price_silver ASC",
         )?;
         let rows = statement.query_map(
-            params![item_type_id, quality_level, enchantment_level],
+            params![
+                base,
+                quality_level,
+                enchantment_level,
+                item_type_id,
+                pattern
+            ],
             map_order_row,
         )?;
         let mut orders = Vec::new();
@@ -676,12 +696,17 @@ impl Store {
         quality_level: Option<i64>,
         enchantment_level: Option<i64>,
     ) -> Result<Vec<StoredOrder>> {
+        let (base, inline) = split_enchanted(item_type_id);
+        let pattern = item_match_pattern(item_type_id);
+        let enchantment = enchantment_level.or(inline);
         let mut statement = self.conn.prepare(
             "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
                     enchantment_level, unit_price_silver, amount, auction_type, expires,
                     source, observed_at
              FROM observed_orders o
-             WHERE o.item_type_id = ?1
+             WHERE (o.item_type_id = ?1
+                    OR o.item_type_id = ?4
+                    OR o.item_type_id LIKE ?5 ESCAPE '\\')
                AND (?2 IS NULL OR o.quality_level = ?2)
                AND (?3 IS NULL OR o.enchantment_level = ?3)
                AND o.observed_at = (
@@ -693,7 +718,7 @@ impl Store {
              ORDER BY o.location_id ASC, o.unit_price_silver ASC",
         )?;
         let rows = statement.query_map(
-            params![item_type_id, quality_level, enchantment_level],
+            params![base, quality_level, enchantment, item_type_id, pattern],
             map_order_row,
         )?;
         let mut orders = Vec::new();
@@ -811,6 +836,41 @@ fn map_order_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredOrder> {
         source: row.get(10)?,
         observed_at: row.get(11)?,
     })
+}
+
+/// Split an item id into its base id and optional `@N` enchantment suffix.
+///
+/// Captured orders keep the game's `@N` suffix (`T6_CAPEITEM_MORGANA@3`) while
+/// callers address the base id plus a separate enchantment level. Only a
+/// numeric suffix counts as an enchantment; anything else stays part of the id.
+#[must_use]
+pub fn split_enchanted(item_type_id: &str) -> (&str, Option<i64>) {
+    match item_type_id.rsplit_once('@') {
+        Some((base, suffix)) if !base.is_empty() => match suffix.parse::<i64>() {
+            Ok(level) => (base, Some(level)),
+            Err(_) => (item_type_id, None),
+        },
+        _ => (item_type_id, None),
+    }
+}
+
+/// `LIKE` pattern matching every `@N` variant of the item id's base.
+///
+/// Capture stores enchanted orders under the game's `@N` form (`T6_X@3`)
+/// while callers address the base id plus a separate enchantment level, so a
+/// lookup matches the id given as well as its `@N` variants. The returned
+/// pattern is `%`-escaped for `LIKE ... ESCAPE '\'`.
+fn item_match_pattern(item_type_id: &str) -> String {
+    let (base, _) = split_enchanted(item_type_id);
+    let mut pattern = String::with_capacity(base.len() + 3);
+    for ch in base.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push_str("@%");
+    pattern
 }
 
 /// Wrap `query` in `%…%` and escape SQL `LIKE` metacharacters (`\`, `%`, `_`).
@@ -1230,5 +1290,86 @@ mod tests {
 
         store.remove_favorite(2, "T4_SOUL", 1, 0).unwrap();
         assert!(store.favorites().unwrap().is_empty());
+    }
+
+    /// One observation holding a single enchanted order, as capture stores it.
+    fn enchanted_offer(id: i64, item_type_id: &str, enchant: i64, hash: &str) -> Observation {
+        Observation::MarketOrders(MarketOrdersObservation {
+            source: AuctionSource::Offers,
+            server_id: None,
+            location_id: "4002".to_string(),
+            context: None,
+            snapshot_hash: hash.to_string(),
+            orders: vec![MarketOrder {
+                id,
+                item_type_id: item_type_id.to_string(),
+                location_id: Some("4002".to_string()),
+                quality_level: Some(4),
+                enchantment_level: Some(enchant),
+                unit_price_silver: 9_000_000,
+                amount: 1,
+                auction_type: "offer".to_string(),
+                ..MarketOrder::default()
+            }],
+        })
+    }
+
+    /// Capture keeps the game's `@N` suffix on `item_type_id`; callers address
+    /// the bare id (plus a separate enchantment level) and must still find it.
+    #[test]
+    fn enchanted_orders_match_base_and_suffixed_item_ids() {
+        let mut store = Store::open_in_memory().expect("open");
+        let item = "T6_CAPEITEM_MORGANA@3";
+        store
+            .insert_observations(&[enchanted_offer(1, item, 3, "h1")], 1_000)
+            .unwrap();
+
+        for query in [item, "T6_CAPEITEM_MORGANA", "T6_CAPEITEM_MORGANA@3"] {
+            assert_eq!(
+                store.latest_orders(query, None).unwrap().len(),
+                1,
+                "latest_orders({query})"
+            );
+            assert_eq!(
+                store
+                    .latest_orders_for_item(query, Some(4), Some(3))
+                    .unwrap()
+                    .len(),
+                1,
+                "latest_orders_for_item({query})"
+            );
+        }
+        // The bare id also resolves the enchantment level from the suffix.
+        assert_eq!(
+            store
+                .latest_orders_for_item(item, Some(4), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .latest_orders_scoped("T6_CAPEITEM_MORGANA", 4, 3)
+                .unwrap()
+                .len(),
+            1
+        );
+        // A different enchantment must not match.
+        assert!(
+            store
+                .latest_orders_for_item("T6_CAPEITEM_MORGANA", Some(4), Some(2))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn item_match_pattern_escapes_like_wildcards() {
+        // `_` is also a LIKE wildcard, so it is escaped like `%` and `\`.
+        assert_eq!(item_match_pattern("T6_A@3"), "T6\\_A@%");
+        assert_eq!(item_match_pattern("T6_A"), "T6\\_A@%");
+        assert_eq!(item_match_pattern("T6_%A"), "T6\\_\\%A@%");
+        // A non-numeric suffix is part of the id, not an enchantment.
+        assert_eq!(item_match_pattern("T6_A@x"), "T6\\_A@x@%");
     }
 }

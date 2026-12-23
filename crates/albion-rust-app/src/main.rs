@@ -78,9 +78,12 @@ enum Command {
     },
     /// Read locally observed market orders for an item.
     Orders {
-        /// Item type id to query, e.g. `T4_BAG`.
+        /// Item type id to query, e.g. `T4_BAG` or `T6_CAPEITEM_MORGANA@3`.
         #[arg(long)]
         item: String,
+        /// Enchantment level 0-4 (matches the `@N` suffix capture stores).
+        #[arg(long)]
+        enchant: Option<i64>,
         /// Restrict to a single location id.
         #[arg(long)]
         location: Option<String>,
@@ -150,6 +153,9 @@ enum Command {
         /// Seconds before cached AODP data is refetched.
         #[arg(long, default_value_t = 600)]
         max_age: u64,
+        /// Seconds before a local observation is treated as stale (0 = keep all).
+        #[arg(long, default_value_t = 12 * 60 * 60)]
+        max_local_age: u64,
         /// Skip the cache read (fresh data is still written back).
         #[arg(long)]
         no_cache: bool,
@@ -249,10 +255,11 @@ fn main() -> anyhow::Result<()> {
         )?,
         Command::Orders {
             item,
+            enchant,
             location,
             db,
             json,
-        } => run_orders(&item, location.as_deref(), db.as_deref(), json)?,
+        } => run_orders(&item, enchant, location.as_deref(), db.as_deref(), json)?,
         Command::Histories { item, db, json } => run_histories(item, db.as_deref(), json)?,
         Command::Gold { db, json } => run_gold(db.as_deref(), json)?,
         Command::Status { db, json } => run_status(&config, db.as_deref(), json)?,
@@ -266,6 +273,7 @@ fn main() -> anyhow::Result<()> {
             premium,
             endpoint,
             max_age,
+            max_local_age,
             no_cache,
             timeout,
             db,
@@ -282,6 +290,7 @@ fn main() -> anyhow::Result<()> {
                 premium,
                 endpoint,
                 max_age,
+                max_local_age,
                 no_cache,
                 timeout,
                 db,
@@ -450,11 +459,17 @@ fn run_capture(
         return Ok(());
     }
 
+    let device = if source.device().is_empty() {
+        source
+            .resolved_device()
+            .map(|device| format!("{} (auto)", device.name))
+            .unwrap_or_else(|_| "(auto)".to_string())
+    } else {
+        source.device().to_string()
+    };
     println!(
-        "device={} filter={filter:?} datagrams={datagrams} payload_bytes={payload_bytes} attempts={} restarts={}",
-        source.device(),
-        stats.attempts,
-        stats.restarts
+        "device={device} filter={filter:?} datagrams={datagrams} payload_bytes={payload_bytes} attempts={} restarts={}",
+        stats.attempts, stats.restarts
     );
     Ok(())
 }
@@ -652,8 +667,21 @@ fn run_dump_packet(
     Ok(())
 }
 
+/// Resolve the item id and enchantment to query from `--item` and `--enchant`.
+///
+/// `--item` may be a bare id (`T6_X`) or already carry the `@N` suffix capture
+/// stores (`T6_X@3`); `--enchant` fills or overrides the suffix. The returned
+/// level is `None` only when the id was bare and no `--enchant` was given, in
+/// which case every enchantment of the item is shown.
+fn resolve_item_query(item: &str, enchant: Option<i64>) -> (String, Option<i64>) {
+    let (base, inline) = albion_rust_market::split_enchanted_id(item.trim());
+    let level = enchant.or(inline);
+    (base.to_string(), level)
+}
+
 fn run_orders(
     item: &str,
+    enchant: Option<i64>,
     location: Option<&str>,
     db: Option<&Path>,
     json: bool,
@@ -664,9 +692,14 @@ fn run_orders(
     };
     let store = albion_rust_store::Store::open(&path)
         .with_context(|| format!("open observations db {}", path.display()))?;
-    let orders = store
-        .latest_orders(item, location)
-        .context("query local market orders")?;
+    let (base, level) = resolve_item_query(item, enchant);
+    let query_item = albion_rust_market::enchanted_id(&base, level.unwrap_or(0));
+    let orders: Vec<_> = store
+        .latest_orders(&query_item, location)
+        .context("query local market orders")?
+        .into_iter()
+        .filter(|order| level.is_none_or(|level| order.enchantment_level == level))
+        .collect();
 
     if json {
         println!(
@@ -677,7 +710,7 @@ fn run_orders(
     }
 
     if orders.is_empty() {
-        println!("no local orders for item={item}");
+        println!("no local orders for item={query_item}");
         return Ok(());
     }
 
@@ -893,6 +926,7 @@ struct BestOptions {
     premium: bool,
     endpoint: Option<String>,
     max_age: u64,
+    max_local_age: u64,
     no_cache: bool,
     timeout: u64,
     db: Option<PathBuf>,
@@ -943,6 +977,7 @@ fn run_best(config: &Config, opts: BestOptions) -> anyhow::Result<()> {
         source,
         endpoint: opts.endpoint.clone(),
         max_age: Duration::from_secs(opts.max_age),
+        max_local_age: Duration::from_secs(opts.max_local_age),
         no_cache: opts.no_cache,
         timeout: Duration::from_secs(opts.timeout.max(1)),
     };
