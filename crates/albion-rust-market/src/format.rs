@@ -13,7 +13,12 @@ pub fn format_share(board: &Board, tax: TaxConfig, now: i64) -> String {
     let rec = analyze(board, tax);
     let mut out = String::new();
 
-    let mut heading = format!("{} Q{}", board.item_type_id, board.quality_level);
+    let mut heading = format!(
+        "{} Q{} {}",
+        board.item_type_id,
+        board.quality_level,
+        quality_name(board.quality_level)
+    );
     if board.enchantment_level > 0 {
         let _ = write!(heading, " E{}", board.enchantment_level);
     }
@@ -86,6 +91,19 @@ pub fn format_share(board: &Board, tax: TaxConfig, now: i64) -> String {
     }
 
     out
+}
+
+/// Human-readable Albion quality name for a quality level (1..=5).
+#[must_use]
+pub fn quality_name(level: i64) -> &'static str {
+    match level {
+        1 => "Normal",
+        2 => "Good",
+        3 => "Outstanding",
+        4 => "Excellent",
+        5 => "Masterpiece",
+        _ => "Unknown",
+    }
 }
 
 fn opt_silver(value: Option<i64>) -> String {
@@ -169,7 +187,7 @@ mod tests {
             ],
         );
         let text = format_share(&board, TaxConfig::premium(), 2_000_000);
-        assert!(text.contains("T4_SOUL Q1 \u{00b7} east"));
+        assert!(text.contains("T4_SOUL Q1 Normal \u{00b7} east"));
         assert!(text.contains("Buy order low = Martlock 64 (place 65)"));
         assert!(text.contains("Buy now       = Brecilien 67"));
         assert!(text.contains("Sell here     = Martlock 115"));

@@ -15,7 +15,7 @@ use albion_rust_core::ServerId;
 use albion_rust_core::clock::unix_millis;
 use albion_rust_market::{
     Board, BoardQuery, DEFAULT_CITIES, PriceRow, PriceSource, TaxConfig, build_board, format_share,
-    price_check,
+    price_check, quality_name,
 };
 use albion_rust_store::{Favorite, Store, StoredOrder};
 use albion_rust_upload::{Queue, QueueDiagnostics};
@@ -86,8 +86,11 @@ type FetchResult = Result<(Board, Option<String>), String>;
 #[derive(Debug)]
 struct BestPanel {
     item: String,
+    query: String,
+    tier: Option<i64>,
+    enchant: Option<i64>,
     quality: i64,
-    enchant: i64,
+    results: Vec<String>,
     server: ServerId,
     cities: String,
     premium: bool,
@@ -107,8 +110,11 @@ impl BestPanel {
     fn new() -> Self {
         Self {
             item: "T4_SOUL".to_string(),
+            query: String::new(),
+            tier: None,
+            enchant: None,
             quality: 1,
-            enchant: 0,
+            results: Vec::new(),
             server: ServerId::Asia,
             cities: String::new(),
             premium: true,
@@ -123,6 +129,11 @@ impl BestPanel {
             signature: String::new(),
             last_auto: None,
         }
+    }
+
+    /// Enchantment used for the board query; "Any" in the search means E0.
+    fn enchant_level(&self) -> i64 {
+        self.enchant.unwrap_or(0)
     }
 
     fn tax(&self) -> TaxConfig {
@@ -221,11 +232,11 @@ const ENCHANT_OPTIONS: &[(Option<i64>, &str)] = &[
 ];
 const QUALITY_OPTIONS: &[(Option<i64>, &str)] = &[
     (None, "Any"),
-    (Some(1), "Q1"),
-    (Some(2), "Q2"),
-    (Some(3), "Q3"),
-    (Some(4), "Q4"),
-    (Some(5), "Q5"),
+    (Some(1), "Q1 Normal"),
+    (Some(2), "Q2 Good"),
+    (Some(3), "Q3 Outstanding"),
+    (Some(4), "Q4 Excellent"),
+    (Some(5), "Q5 Masterpiece"),
 ];
 
 /// Render an `Option<i64>` picker; returns true when the value changed.
@@ -395,6 +406,20 @@ impl App {
         }
 
         self.refresh_price();
+        self.refresh_best_search();
+    }
+
+    /// Re-run the Best-price item search against the local store (same search
+    /// behaviour as the price checker: name/id substring, tier and enchant).
+    fn refresh_best_search(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let query = self.best.query.trim();
+        let name = (!query.is_empty()).then_some(query);
+        self.best.results = store
+            .search_item_ids(name, self.best.tier, self.best.enchant, 200)
+            .unwrap_or_default();
     }
 
     /// Re-run the price-checker search + row aggregation from the local store.
@@ -460,7 +485,7 @@ impl App {
             "{}|{}|{}|{}|{}",
             self.best.item.trim(),
             self.best.quality,
-            self.best.enchant,
+            self.best.enchant_level(),
             self.best.server.numeric(),
             self.best.cities.trim(),
         );
@@ -722,11 +747,12 @@ impl App {
             server: self.best.server,
             item_type_id: self.best.item.trim().to_string(),
             quality_level: self.best.quality,
-            enchantment_level: self.best.enchant,
+            enchantment_level: self.best.enchant_level(),
             cities,
             source: PriceSource::Auto,
             endpoint: None,
             max_age: Duration::from_secs(600),
+            max_local_age: albion_rust_market::DEFAULT_MAX_LOCAL_AGE,
             no_cache: false,
             timeout: Duration::from_secs(15),
         };
@@ -748,15 +774,72 @@ impl App {
 
     fn best_form(&mut self, ui: &mut egui::Ui) {
         ui.heading("Best price");
-        ui.label("Item id (e.g. T4_SOUL)");
-        ui.text_edit_singleline(&mut self.best.item);
+        ui.label("Item name or id contains");
+        if ui.text_edit_singleline(&mut self.best.query).changed() {
+            self.dirty = true;
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label("Quality");
-            ui.add(egui::DragValue::new(&mut self.best.quality).range(1..=5));
+            ui.label("Tier");
+            if option_combo(ui, "best_tier", &mut self.best.tier, TIER_OPTIONS) {
+                self.dirty = true;
+            }
             ui.label("Enchant");
-            ui.add(egui::DragValue::new(&mut self.best.enchant).range(0..=4));
+            if option_combo(ui, "best_enchant", &mut self.best.enchant, ENCHANT_OPTIONS) {
+                self.dirty = true;
+            }
         });
+        ui.horizontal(|ui| {
+            ui.label("Quality");
+            let mut quality = Some(self.best.quality);
+            if option_combo(ui, "best_quality", &mut quality, QUALITY_OPTIONS)
+                && let Some(selected) = quality
+            {
+                self.best.quality = selected;
+                self.best.needs_refresh = true;
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(format!("{} matching item(s)", self.best.results.len()));
+        let mut clicked = None;
+        egui::ScrollArea::vertical()
+            .id_salt("best_results_items")
+            .max_height(160.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for item in self.best.results.clone() {
+                    let selected = self.best.item.trim() == item.as_str();
+                    ui.horizontal(|ui| {
+                        self.item_icon(
+                            ui,
+                            &item,
+                            self.best.quality,
+                            self.best.enchant.unwrap_or(0),
+                        );
+                        let label = self.item_name(&item);
+                        if ui
+                            .selectable_label(selected, label)
+                            .on_hover_text(item.as_str())
+                            .clicked()
+                        {
+                            clicked = Some(item);
+                        }
+                    });
+                }
+            });
+        if let Some(item) = clicked {
+            self.best.item = item;
+            self.best.needs_refresh = true;
+        }
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Selected: {} ({})",
+                self.best.item.trim(),
+                quality_name(self.best.quality)
+            ))
+            .weak(),
+        );
         ui.add_space(4.0);
         ui.label("Server");
         egui::ComboBox::from_id_salt("best_server")
@@ -836,13 +919,14 @@ impl App {
         }
         ui.horizontal(|ui| {
             let item = self.best.item.trim().to_string();
-            self.item_icon(ui, &item, self.best.quality, self.best.enchant);
+            self.item_icon(ui, &item, self.best.quality, self.best.enchant_level());
             let name = self.item_name(&item);
             let heading = if name.is_empty() {
                 "Best price".to_string()
             } else {
                 name
             };
+            let heading = format!("{heading} — {}", quality_name(self.best.quality));
             ui.label(egui::RichText::new(heading).strong())
                 .on_hover_text(item.as_str());
             if !self.best.share.is_empty() && ui.button("Copy for chat").clicked() {
@@ -1211,11 +1295,16 @@ impl App {
         {
             ui.separator();
             ui.heading("Live capture");
-            let device = self.capture.device();
-            ui.label(format!(
-                "device: {}",
-                if device.is_empty() { "(auto)" } else { device }
-            ));
+            let configured = self.capture.device();
+            let device = if configured.is_empty() {
+                match self.capture.resolved_device() {
+                    Some(resolved) => format!("{resolved} (auto)"),
+                    None => "(auto)".to_string(),
+                }
+            } else {
+                configured.to_string()
+            };
+            ui.label(format!("device: {device}"));
             ui.label(format!(
                 "state: {}",
                 if self.capture.is_running() {
