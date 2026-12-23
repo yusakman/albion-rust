@@ -400,11 +400,11 @@ mod tests {
         assert_eq!(built.board.enchantment_level, 3);
     }
 
-    /// A stale observation (older than `max_local_age`) must not be shown as a
-    /// live price: capture keeps the first `observed_at` of a repeated snapshot,
-    /// so a delisted order would otherwise stay the cheapest forever.
+    /// A newer snapshot supersedes the one it replaced: an offer the city's
+    /// market no longer lists must not linger as the cheapest price, even with
+    /// the staleness cap disabled.
     #[test]
-    fn stale_local_observations_are_dropped() {
+    fn newer_snapshot_supersedes_older_listing() {
         let mut store = Store::open_in_memory().expect("open");
         store
             .insert_observations(
@@ -433,18 +433,50 @@ mod tests {
             )
             .unwrap();
 
-        // 12h after the first row but still inside the window for the second: the
-        // old cheap offer is stale, the new one is not.
+        let mut query = local_query("T4_SOUL", 0, 0);
+        query.max_local_age = Duration::ZERO;
+        let built = build_board_with_store(&store, &query, 200_000).expect("build");
+        assert_eq!(built.board.quotes.len(), 1);
+        assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(95));
+    }
+
+    /// A slice whose newest snapshot is older than `max_local_age` is dropped,
+    /// while a freshly captured one for another city still shows.
+    #[test]
+    fn stale_local_observations_are_dropped() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(
+                &[Observation::MarketOrders(MarketOrdersObservation {
+                    source: AuctionSource::Offers,
+                    server_id: None,
+                    location_id: "0007".to_string(),
+                    context: None,
+                    snapshot_hash: "old".to_string(),
+                    orders: vec![order(1, "0007", "offer", 910_000)],
+                })],
+                100_000,
+            )
+            .unwrap();
+        store
+            .insert_observations(
+                &[Observation::MarketOrders(MarketOrdersObservation {
+                    source: AuctionSource::Offers,
+                    server_id: None,
+                    location_id: "4002".to_string(),
+                    context: None,
+                    snapshot_hash: "new".to_string(),
+                    orders: vec![order(2, "4002", "offer", 950_000)],
+                })],
+                200_000,
+            )
+            .unwrap();
+
         let now = 100_000 + 12 * 60 * 60 * 1000 + 1;
         let built =
             build_board_with_store(&store, &local_query("T4_SOUL", 0, 0), now).expect("build");
         assert_eq!(built.board.quotes.len(), 1);
+        assert_eq!(built.board.quotes[0].city, "Fort Sterling");
         assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(95));
-
-        // With the cap disabled, the stale cheap offer wins again.
-        let mut query = local_query("T4_SOUL", 0, 0);
-        query.max_local_age = Duration::ZERO;
-        let built = build_board_with_store(&store, &query, now).expect("build");
-        assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(91));
     }
 }
