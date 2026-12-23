@@ -10,6 +10,7 @@ pub struct Config {
     pub capture: CaptureConfig,
     pub upload: UploadConfig,
     pub storage: StorageConfig,
+    pub ui: UiConfig,
 }
 
 impl Default for Config {
@@ -19,6 +20,7 @@ impl Default for Config {
             capture: CaptureConfig::default(),
             upload: UploadConfig::default(),
             storage: StorageConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -73,6 +75,16 @@ impl Default for StorageConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Fetch item icons from Albion's render endpoint. Off by default so the
+    /// desktop view stays network-free on low-end machines.
+    pub icons: bool,
+    /// Resolve item names from Albion's gameinfo endpoint. Off by default.
+    pub names: bool,
+}
+
 impl Config {
     pub fn from_toml(src: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(src)
@@ -91,12 +103,23 @@ mod tests {
     fn defaults_are_valid_and_round_trip() {
         let cfg = Config::default();
         assert!(!cfg.upload.enabled);
+        assert!(!cfg.ui.icons);
+        assert!(!cfg.ui.names);
         assert_eq!(cfg.capture.filter, DEFAULT_CAPTURE_FILTER);
         assert_eq!(cfg.server, ServerId::Asia);
         let rendered = cfg.to_toml().expect("serializes");
         let parsed = Config::from_toml(&rendered).expect("parses");
         assert_eq!(parsed.server, cfg.server);
         assert_eq!(parsed.capture.filter, cfg.capture.filter);
+        assert_eq!(parsed.ui.icons, cfg.ui.icons);
+        assert_eq!(parsed.ui.names, cfg.ui.names);
+    }
+
+    #[test]
+    fn ui_media_flags_can_be_enabled_in_toml() {
+        let cfg = Config::from_toml("[ui]\nicons = true\nnames = true\n").expect("parses");
+        assert!(cfg.ui.icons);
+        assert!(cfg.ui.names);
     }
 
     #[test]

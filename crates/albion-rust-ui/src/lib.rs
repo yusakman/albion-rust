@@ -13,6 +13,9 @@ mod app;
 mod icons;
 
 #[cfg(feature = "ui")]
+mod media;
+
+#[cfg(feature = "ui")]
 mod names;
 
 #[cfg(all(feature = "ui", feature = "live"))]

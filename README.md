@@ -221,7 +221,17 @@ topics = [
 
 [storage]
 retention_days = 7
+
+[ui]
+icons = false               # item icons from render.albiononline.com
+names = false               # item names from gameinfo.albiononline.com
 ```
+
+The desktop view makes **no** network calls for icons or names unless you set
+these flags or flip the **Icons** / **Names** checkboxes in the toolbar. Both
+are off by default so the client stays lightweight (no worker threads, no TLS
+client, no texture memory) on older machines; when enabled, fetches share one
+HTTP client and a two-worker pool and are cached on disk.
 
 The local database defaults to
 `%LOCALAPPDATA%\albion-rust\albion-rust.sqlite` on Windows or

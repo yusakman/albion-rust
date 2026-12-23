@@ -24,6 +24,7 @@ use eframe::egui;
 #[cfg(feature = "live")]
 use crate::capture::{CaptureController, CapturedItem};
 use crate::icons::{IconCache, icon_cell};
+use crate::media::{MediaReceiver, media_channel};
 use crate::names::NameCache;
 
 /// Maximum rows fetched per poll.
@@ -40,6 +41,10 @@ pub struct UiOptions {
     pub device: String,
     /// BPF capture filter for the embedded `live` pipeline.
     pub filter: String,
+    /// Fetch item icons from Albion's render endpoint (off by default).
+    pub icons: bool,
+    /// Resolve item names from Albion's gameinfo endpoint (off by default).
+    pub names: bool,
 }
 
 /// Open the desktop window. Blocks until the window is closed.
@@ -284,6 +289,7 @@ struct App {
     price: PricePanel,
     icons: IconCache,
     names: NameCache,
+    media: MediaReceiver,
     error: Option<String>,
     /// Operator-pinned market location used when a live session has not yet
     /// seen a `Join`/cluster change (e.g. capture started mid-game).
@@ -303,6 +309,11 @@ impl App {
         #[cfg(feature = "live")]
         let capture =
             CaptureController::new(options.device, options.filter, options.db_path.clone());
+        let (sender, receiver) = media_channel();
+        let media_config = albion_rust_core::config::UiConfig {
+            icons: options.icons,
+            names: options.names,
+        };
         let mut app = Self {
             store: Store::open(&options.db_path).ok(),
             queue: Queue::open(&options.db_path).ok(),
@@ -321,8 +332,9 @@ impl App {
             queue_diag: None,
             best: BestPanel::new(),
             price: PricePanel::new(),
-            icons: IconCache::new(),
-            names: NameCache::new(),
+            icons: IconCache::new(&media_config, sender.clone()),
+            names: NameCache::new(&media_config, sender),
+            media: receiver,
             error: None,
             #[cfg(feature = "live")]
             location_override: String::new(),
@@ -511,8 +523,12 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.icons.poll(ui.ctx());
-        self.names.poll(ui.ctx());
+        let media_results = self.media.drain();
+        if !media_results.is_empty() {
+            self.icons.poll(ui.ctx(), &media_results);
+            self.names.poll(&media_results);
+        }
+        let media_busy = self.icons.is_busy() || self.names.is_busy();
         self.poll_best_fetch();
         #[cfg(feature = "live")]
         {
@@ -530,7 +546,11 @@ impl eframe::App for App {
             self.dirty = false;
             self.refresh();
         }
-        ui.ctx().request_repaint_after(self.poll_interval);
+        ui.ctx().request_repaint_after(if media_busy {
+            Duration::from_millis(250)
+        } else {
+            self.poll_interval
+        });
 
         egui::Panel::top("header").show(ui, |ui| self.header(ui));
         egui::Panel::top("capture_bar").show(ui, |ui| self.capture_bar(ui));
@@ -572,6 +592,24 @@ impl App {
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Refresh").clicked() {
+                    self.dirty = true;
+                }
+                let mut icons = self.icons.is_enabled();
+                if ui
+                    .checkbox(&mut icons, "Icons")
+                    .on_hover_text("Fetch item icons from render.albiononline.com")
+                    .changed()
+                {
+                    self.icons.set_enabled(icons);
+                    self.dirty = true;
+                }
+                let mut names = self.names.is_enabled();
+                if ui
+                    .checkbox(&mut names, "Names")
+                    .on_hover_text("Resolve item names from gameinfo.albiononline.com")
+                    .changed()
+                {
+                    self.names.set_enabled(names);
                     self.dirty = true;
                 }
             });
@@ -1107,14 +1145,20 @@ impl App {
 
     /// Draw an item icon into a fixed-size cell using the background cache.
     fn item_icon(&mut self, ui: &mut egui::Ui, item: &str, quality: i64, enchant: i64) {
-        let texture = self.icons.texture(&self.ctx, item, quality, enchant);
-        icon_cell(ui, texture.as_ref());
+        if !self.icons.is_enabled() {
+            return;
+        }
+        let texture = self.icons.texture(item, quality, enchant);
+        match texture {
+            Some(texture) => icon_cell(ui, Some(&texture)),
+            None => icon_cell(ui, None),
+        }
     }
 
     /// Human-readable name for an item id, falling back to the id until it
     /// resolves (see [`crate::names`]).
     fn item_name(&mut self, item: &str) -> String {
-        self.names.name(&self.ctx, item)
+        self.names.name(item)
     }
 
     fn price_results(&mut self, ui: &mut egui::Ui) {

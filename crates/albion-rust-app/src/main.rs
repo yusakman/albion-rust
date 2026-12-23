@@ -1198,6 +1198,8 @@ fn run_ui(config: &Config, db: Option<&Path>, poll_seconds: u64) -> anyhow::Resu
         poll_interval: Duration::from_secs(poll_seconds.max(1)),
         device: config.capture.device.clone().unwrap_or_default(),
         filter: config.capture.filter.clone(),
+        icons: config.ui.icons,
+        names: config.ui.names,
     })
     .map_err(|error| anyhow::anyhow!("desktop view failed: {error}"))
 }
