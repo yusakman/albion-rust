@@ -12,7 +12,9 @@ pub mod offline;
 pub mod supervisor;
 
 pub use datagram::{CaptureStats, CaptureSummary, Datagram};
-pub use devices::{CaptureDevice, DeviceChange, DeviceMonitor, list_devices, resolve_device};
+pub use devices::{
+    CaptureDevice, DeviceChange, DeviceMonitor, list_devices, pick_capture_device, resolve_device,
+};
 pub use error::{CaptureError, Result};
 pub use live::{CaptureOptions, LiveSource, LiveSummary, StopFlag};
 pub use offline::{OfflineOptions, OfflineReader, OfflineSource, OfflineSummary};

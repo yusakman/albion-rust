@@ -85,6 +85,13 @@ installer). Dot-source `scripts/setup-npcap-env.ps1` before building with
 Offline replay (`replay`, `dump-packet`) needs no Npcap and always builds. See
 the README sections "Live capture on Windows" and "Packets arrive but no rows".
 
+With `capture.device = ""` the auto-select prefers the adapter that owns the
+IPv4 default route (`route print -4`) and falls back to physical over virtual
+adapters (Hyper-V/WSL/VPN/Docker); `pick_capture_device` in
+`crates/albion-rust-capture/src/devices.rs` holds the scoring. A `packets 0`
+symptom usually means the wrong adapter or no game traffic right now, not a
+decode fault — pin `capture.device` or check `albion-rust devices`.
+
 ### Session location is required for city market orders
 
 City market orders ship `LocationId:null` and are attributed to the session

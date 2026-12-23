@@ -124,6 +124,7 @@ pub struct CaptureController {
     filter: String,
     db_path: PathBuf,
     status: Arc<CaptureStatus>,
+    resolved_device: Arc<Mutex<Option<String>>>,
     last_error: Arc<Mutex<Option<String>>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Operator-pinned market location, shared with the running consumer so a
@@ -153,6 +154,7 @@ impl CaptureController {
             filter: filter.into(),
             db_path,
             status: Arc::new(CaptureStatus::default()),
+            resolved_device: Arc::new(Mutex::new(None)),
             last_error: Arc::new(Mutex::new(None)),
             waker: None,
             location_override: Arc::new(Mutex::new(None)),
@@ -196,6 +198,15 @@ impl CaptureController {
         &self.status
     }
 
+    /// The adapter actually opened when the device is blank (auto-selected).
+    #[must_use]
+    pub fn resolved_device(&self) -> Option<String> {
+        self.resolved_device
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
         self.last_error
@@ -225,6 +236,14 @@ impl CaptureController {
         let (tx, rx) = crossbeam_channel::bounded::<Datagram>(4096);
         let source = LiveSource::new(self.device.clone(), self.filter.clone())
             .with_options(CaptureOptions::default());
+        if self.device.trim().is_empty() {
+            if let Ok(device) = source.resolved_device() {
+                *self
+                    .resolved_device
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(device.name);
+            }
+        }
 
         let producer = {
             let source = source.clone();

@@ -593,8 +593,16 @@ impl App {
                 }
 
                 let status = self.capture.status();
-                let device = self.capture.device();
-                let device = if device.is_empty() { "(auto)" } else { device };
+                let configured = self.capture.device();
+                let device = if configured.is_empty() {
+                    match self.capture.resolved_device() {
+                        Some(resolved) => format!("{resolved} (auto)"),
+                        None => "(auto)".to_string(),
+                    }
+                } else {
+                    configured.to_string()
+                };
+                let device = device.as_str();
                 let datagrams = status.datagrams();
                 let observations = status.observations();
                 if running {

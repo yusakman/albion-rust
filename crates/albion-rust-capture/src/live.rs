@@ -122,6 +122,11 @@ mod backend {
             self.options
         }
 
+        /// The device name that will actually be opened (resolves "(auto)").
+        pub fn resolved_device(&self) -> CaptureResult<crate::CaptureDevice> {
+            crate::devices::resolve_device(Some(&self.device))
+        }
+
         pub fn open(&self) -> CaptureResult<pcap::Capture<pcap::Active>> {
             let resolved = crate::devices::resolve_device(Some(&self.device))?;
             let mut capture = pcap::Capture::from_device(resolved.name.as_str())
@@ -242,6 +247,10 @@ mod backend {
             _stop: std::sync::Arc<StopFlag>,
             _max_datagrams: Option<u64>,
         ) -> CaptureResult<LiveSummary> {
+            Err(CaptureError::LiveUnavailable)
+        }
+
+        pub fn resolved_device(&self) -> CaptureResult<crate::CaptureDevice> {
             Err(CaptureError::LiveUnavailable)
         }
     }
