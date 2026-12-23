@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -147,6 +147,13 @@ impl Store {
             CREATE INDEX IF NOT EXISTS ix_observed_orders_item
                 ON observed_orders (server_id, item_type_id, location_id, observed_at DESC);
 
+            CREATE INDEX IF NOT EXISTS ix_observed_orders_slice
+                ON observed_orders (server_id, location_id, source, auction_type,
+                                    quality_level, enchantment_level, item_type_id, observed_at DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_observed_orders_order
+                ON observed_orders (server_id, item_type_id, order_id, observed_at DESC);
+
             CREATE TABLE IF NOT EXISTS observed_histories (
                 observed_at     INTEGER NOT NULL,
                 server_id       INTEGER NOT NULL DEFAULT 0,
@@ -165,6 +172,9 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS ix_observed_histories_item
                 ON observed_histories (server_id, albion_id, location_id, observed_at DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_observed_histories_query
+                ON observed_histories (albion_id, location_id, quality_level, ts DESC, observed_at DESC);
 
             CREATE TABLE IF NOT EXISTS observed_gold (
                 observed_at INTEGER NOT NULL,
@@ -365,6 +375,12 @@ impl Store {
     ///
     /// Accepts both the bare item id (`T6_X`) and the enchanted form stored for
     /// captured orders (`T6_X@3`); see [`item_match_pattern`].
+    ///
+    /// Each `(location, source, side, quality, enchantment)` slice shows what
+    /// its newest snapshot contained. A market query returns the whole listing
+    /// for that slice, so rows the newest snapshot dropped (sold/delisted) are
+    /// gone — taking the per-order maximum instead kept them alive as the
+    /// cheapest price forever.
     pub fn latest_orders(
         &self,
         item_type_id: &str,
@@ -376,18 +392,23 @@ impl Store {
             "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
                     enchantment_level, unit_price_silver, amount, auction_type, expires,
                     source, observed_at
-             FROM observed_orders o
-             WHERE (o.item_type_id = ?1
-                    OR o.item_type_id = ?3
-                    OR o.item_type_id LIKE ?4 ESCAPE '\\')
-               AND (?2 IS NULL OR o.location_id = ?2)
-               AND o.observed_at = (
-                   SELECT MAX(i.observed_at) FROM observed_orders i
-                   WHERE i.order_id = o.order_id
-                     AND i.server_id = o.server_id
-                     AND i.item_type_id = o.item_type_id
-               )
-             ORDER BY o.unit_price_silver ASC, o.order_id ASC",
+             FROM (
+                 SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
+                        enchantment_level, unit_price_silver, amount, auction_type, expires,
+                        source, observed_at,
+                        DENSE_RANK() OVER (
+                            PARTITION BY server_id, location_id, source, auction_type,
+                                         quality_level, enchantment_level, item_type_id
+                            ORDER BY observed_at DESC
+                        ) AS snapshot_rank
+                 FROM observed_orders
+                 WHERE (item_type_id = ?1
+                        OR item_type_id = ?3
+                        OR item_type_id LIKE ?4 ESCAPE '\\')
+                   AND (?2 IS NULL OR location_id = ?2)
+             )
+             WHERE snapshot_rank = 1
+             ORDER BY unit_price_silver ASC, order_id ASC",
         )?;
         let rows = statement.query_map(
             params![base, location, item_type_id, pattern],
@@ -416,17 +437,22 @@ impl Store {
             "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
                     enchantment_level, unit_price_silver, amount, auction_type, expires,
                     source, observed_at
-             FROM observed_orders o
-             WHERE (?1 IS NULL OR o.item_type_id LIKE ?1 ESCAPE '\\')
-               AND (?2 IS NULL OR o.location_id LIKE ?2 ESCAPE '\\')
-               AND o.observed_at = (
-                   SELECT MAX(i.observed_at) FROM observed_orders i
-                   WHERE i.order_id = o.order_id
-                     AND i.server_id = o.server_id
-                     AND i.item_type_id = o.item_type_id
-               )
-             ORDER BY o.observed_at DESC, o.item_type_id ASC, o.location_id ASC,
-                      o.unit_price_silver ASC, o.order_id ASC
+             FROM (
+                 SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
+                        enchantment_level, unit_price_silver, amount, auction_type, expires,
+                        source, observed_at,
+                        DENSE_RANK() OVER (
+                            PARTITION BY server_id, item_type_id, location_id, source,
+                                         auction_type, quality_level, enchantment_level
+                            ORDER BY observed_at DESC
+                        ) AS snapshot_rank
+                 FROM observed_orders
+                 WHERE (?1 IS NULL OR item_type_id LIKE ?1 ESCAPE '\\')
+                   AND (?2 IS NULL OR location_id LIKE ?2 ESCAPE '\\')
+             )
+             WHERE snapshot_rank = 1
+             ORDER BY observed_at DESC, item_type_id ASC, location_id ASC,
+                      unit_price_silver ASC, order_id ASC
              LIMIT ?3",
         )?;
         let rows = statement.query_map(
@@ -451,6 +477,24 @@ impl Store {
             locations.push(row?);
         }
         Ok(locations)
+    }
+
+    /// Cheap fingerprint of the data the desktop view reads: newest observed
+    /// timestamp and row count per table.
+    ///
+    /// A poll can compare this against its previous value and skip the
+    /// `latest_orders_*` / `price_check` / search queries when nothing changed.
+    pub fn data_version(&self) -> i64 {
+        self.conn
+            .query_row(
+                "SELECT COALESCE((SELECT MAX(observed_at) FROM observed_orders), 0)
+                      + COALESCE((SELECT COUNT(*) FROM observed_orders), 0) * 31
+                      + COALESCE((SELECT COUNT(*) FROM observed_histories), 0) * 131
+                      + COALESCE((SELECT COUNT(*) FROM observed_gold), 0) * 7",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0)
     }
 
     #[must_use]
@@ -624,19 +668,24 @@ impl Store {
             "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
                     enchantment_level, unit_price_silver, amount, auction_type, expires,
                     source, observed_at
-             FROM observed_orders o
-             WHERE (o.item_type_id = ?1
-                    OR o.item_type_id = ?4
-                    OR o.item_type_id LIKE ?5 ESCAPE '\\')
-               AND o.quality_level = ?2
-               AND o.enchantment_level = ?3
-               AND o.observed_at = (
-                   SELECT MAX(i.observed_at) FROM observed_orders i
-                   WHERE i.order_id = o.order_id
-                     AND i.server_id = o.server_id
-                     AND i.item_type_id = o.item_type_id
-               )
-             ORDER BY o.location_id ASC, o.unit_price_silver ASC",
+             FROM (
+                 SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
+                        enchantment_level, unit_price_silver, amount, auction_type, expires,
+                        source, observed_at,
+                        DENSE_RANK() OVER (
+                            PARTITION BY server_id, location_id, source, auction_type,
+                                         quality_level, enchantment_level, item_type_id
+                            ORDER BY observed_at DESC
+                        ) AS snapshot_rank
+                 FROM observed_orders
+                 WHERE (item_type_id = ?1
+                        OR item_type_id = ?4
+                        OR item_type_id LIKE ?5 ESCAPE '\\')
+                   AND quality_level = ?2
+                   AND enchantment_level = ?3
+             )
+             WHERE snapshot_rank = 1
+             ORDER BY location_id ASC, unit_price_silver ASC",
         )?;
         let rows = statement.query_map(
             params![
@@ -703,19 +752,24 @@ impl Store {
             "SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
                     enchantment_level, unit_price_silver, amount, auction_type, expires,
                     source, observed_at
-             FROM observed_orders o
-             WHERE (o.item_type_id = ?1
-                    OR o.item_type_id = ?4
-                    OR o.item_type_id LIKE ?5 ESCAPE '\\')
-               AND (?2 IS NULL OR o.quality_level = ?2)
-               AND (?3 IS NULL OR o.enchantment_level = ?3)
-               AND o.observed_at = (
-                   SELECT MAX(i.observed_at) FROM observed_orders i
-                   WHERE i.order_id = o.order_id
-                     AND i.server_id = o.server_id
-                     AND i.item_type_id = o.item_type_id
-               )
-             ORDER BY o.location_id ASC, o.unit_price_silver ASC",
+             FROM (
+                 SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
+                        enchantment_level, unit_price_silver, amount, auction_type, expires,
+                        source, observed_at,
+                        DENSE_RANK() OVER (
+                            PARTITION BY server_id, location_id, source, auction_type,
+                                         quality_level, enchantment_level, item_type_id
+                            ORDER BY observed_at DESC
+                        ) AS snapshot_rank
+                 FROM observed_orders
+                 WHERE (item_type_id = ?1
+                        OR item_type_id = ?4
+                        OR item_type_id LIKE ?5 ESCAPE '\\')
+                   AND (?2 IS NULL OR quality_level = ?2)
+                   AND (?3 IS NULL OR enchantment_level = ?3)
+             )
+             WHERE snapshot_rank = 1
+             ORDER BY location_id ASC, unit_price_silver ASC",
         )?;
         let rows = statement.query_map(
             params![base, quality_level, enchantment, item_type_id, pattern],
@@ -1364,6 +1418,22 @@ mod tests {
     }
 
     #[test]
+    fn data_version_changes_only_when_rows_change() {
+        let mut store = Store::open_in_memory().expect("open");
+        let empty = store.data_version();
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1000)
+            .unwrap();
+        let first = store.data_version();
+        assert_ne!(first, empty);
+        assert_eq!(store.data_version(), first);
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h2")], 2000)
+            .unwrap();
+        assert_ne!(store.data_version(), first);
+    }
+
+    #[test]
     fn item_match_pattern_escapes_like_wildcards() {
         // `_` is also a LIKE wildcard, so it is escaped like `%` and `\`.
         assert_eq!(item_match_pattern("T6_A@3"), "T6\\_A@%");
@@ -1371,5 +1441,74 @@ mod tests {
         assert_eq!(item_match_pattern("T6_%A"), "T6\\_\\%A@%");
         // A non-numeric suffix is part of the id, not an enchantment.
         assert_eq!(item_match_pattern("T6_A@x"), "T6\\_A@x@%");
+    }
+
+    /// A market snapshot lists the whole city listing for one side, so the
+    /// newest snapshot replaces the previous one: offers it no longer contains
+    /// (sold or delisted) must not survive as the cheapest price.
+    #[test]
+    fn newest_snapshot_replaces_the_previous_listing() {
+        let snapshot = |hash: &str, orders: Vec<MarketOrder>| {
+            Observation::MarketOrders(MarketOrdersObservation {
+                source: AuctionSource::Offers,
+                server_id: None,
+                location_id: "1002".to_string(),
+                context: None,
+                snapshot_hash: hash.to_string(),
+                orders,
+            })
+        };
+        let offer = |id: i64, price: i64| MarketOrder {
+            id,
+            item_type_id: "T4_RELIC".to_string(),
+            location_id: Some("1002".to_string()),
+            quality_level: Some(1),
+            enchantment_level: Some(0),
+            unit_price_silver: price,
+            amount: 1,
+            auction_type: "offer".to_string(),
+            ..MarketOrder::default()
+        };
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(
+                &[snapshot(
+                    "old",
+                    vec![offer(1, 2_660_000), offer(2, 2_700_000)],
+                )],
+                1_000,
+            )
+            .unwrap();
+        store
+            .insert_observations(
+                &[snapshot(
+                    "new",
+                    vec![offer(2, 2_700_000), offer(3, 3_840_000)],
+                )],
+                2_000,
+            )
+            .unwrap();
+
+        let orders = store
+            .latest_orders_for_item("T4_RELIC", Some(1), Some(0))
+            .unwrap();
+        assert_eq!(
+            orders
+                .iter()
+                .map(|order| (order.order_id, order.unit_price_silver))
+                .collect::<Vec<_>>(),
+            vec![(2, 2_700_000), (3, 3_840_000)]
+        );
+        assert_eq!(
+            store
+                .latest_orders_for_item("T4_RELIC", Some(1), Some(0))
+                .unwrap()
+                .len(),
+            store.latest_orders("T4_RELIC", None).unwrap().len()
+        );
+        assert_eq!(
+            store.latest_orders_scoped("T4_RELIC", 1, 0).unwrap().len(),
+            2
+        );
     }
 }
