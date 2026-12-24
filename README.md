@@ -310,6 +310,21 @@ cargo run   -p albion-rust-app --features desktop-lite -- ui
 
 `desktop` keeps the full path (icons + names available, still off by default).
 
+### Desktop shortcut and app icon
+
+The window icon and the `.exe` resource both come from
+`crates/albion-rust-app/assets/albion-rust.ico` (embedded at build time by
+`crates/albion-rust-app/build.rs`; the same bytes set the egui window icon).
+To build both desktop binaries and create the Desktop shortcuts:
+
+```powershell
+.\scripts\install-desktop-shortcuts.ps1 -Build
+```
+
+This writes `Albion Rust` (`target\release`) and `Albion Rust (Lite)`
+(`target\release-lite`, built with `--target-dir` so both can coexist) on the
+Desktop, each launching the `ui` subcommand with that icon.
+
 ### "Packets arrive but no rows" (session location unknown)
 
 City market orders ship `LocationId:null`, so each order is attributed to the

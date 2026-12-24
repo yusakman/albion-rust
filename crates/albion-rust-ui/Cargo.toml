@@ -16,6 +16,7 @@ workspace = true
 # stays light; enable with `--features ui` (or via the app's `ui` feature).
 ui = [
     "dep:eframe",
+    "dep:ico",
     "dep:albion-rust-albion",
     "dep:albion-rust-market",
     "dep:albion-rust-store",
@@ -49,6 +50,7 @@ albion-rust-store = { path = "../albion-rust-store", optional = true }
 albion-rust-upload = { path = "../albion-rust-upload", optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 eframe = { workspace = true, optional = true }
+ico = { version = "0.6", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 reqwest = { workspace = true, features = ["blocking"], optional = true }
 serde_json = { workspace = true, optional = true }

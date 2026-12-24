@@ -24,10 +24,14 @@ store → optional upload → local view) comes before Track A (read API/analyti
 | `albion-rust-aodp` | AODP read API client (prices, arbitrage) |
 | `albion-rust-market` | cross-city price analysis + formatting |
 | `albion-rust-ui` | egui/eframe desktop view (feature `ui`) |
-| `albion-rust-app` | binary `albion-rust` |
+| `albion-rust-app` | binary `albion-rust` (+ icon resource and shortcuts) |
 
 Optional features: `live` (Npcap capture, Windows), `ui` (desktop view),
-`desktop` (`ui` + `live`). Default builds/release builds work without either.
+`desktop` (`ui` + `live`), `desktop-lite` (`desktop` without icon/name
+fetching). Default builds/release builds work without either. The app icon lives
+in `crates/albion-rust-app/assets/albion-rust.ico`; `build.rs` embeds it as the
+Windows exe resource and `albion-rust-ui` reuses the same bytes for the egui
+window icon.
 
 Read `docs/PROTOCOL.md` before protocol work and `docs/DEVIATIONS.md` before
 changing behavior that differs from the reference client. The AODP read API must

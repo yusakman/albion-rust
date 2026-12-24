@@ -53,13 +53,32 @@ pub struct UiOptions {
     pub names: bool,
 }
 
+/// Icon bytes compiled into the binary; shared with the exe resource.
+const APP_ICON: &[u8] = include_bytes!("../../albion-rust-app/assets/albion-rust.ico");
+
+fn window_icon() -> Option<egui::IconData> {
+    let mut cursor = std::io::Cursor::new(APP_ICON);
+    let dir = ico::IconDir::read(&mut cursor).ok()?;
+    let entry = dir.entries().iter().max_by_key(|entry| entry.width())?;
+    let image = entry.decode().ok()?;
+    Some(egui::IconData {
+        rgba: image.rgba_data().to_vec(),
+        width: image.width(),
+        height: image.height(),
+    })
+}
+
 /// Open the desktop window. Blocks until the window is closed.
 pub fn run(options: UiOptions) -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1120.0, 720.0])
+        .with_min_inner_size([760.0, 480.0])
+        .with_title("Albion Rust");
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([760.0, 480.0])
-            .with_title("Albion Rust"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
