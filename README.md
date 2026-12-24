@@ -342,8 +342,13 @@ Fix it either way:
   capturing** (no Stop/Start) and is saved to the store, so it is remembered and
   auto-filled next launch. Common ids: `4002` Fort Sterling, `3005` Caerleon,
   `3008` Martlock, `2004` Bridgewatch, `1002` Lymhurst, `0007` Thetford.
+  A pinned override is kept across zone changes until you change it, so it also
+  works in cities whose id is not in this list (e.g. Brecilien `5003`).
 - **Zone once:** enter a city while capture is running; `opChangeCluster`/`opJoin`
-  will set the location and rows will start appearing.
+  will set the location and rows will start appearing. Leaving a city for a zone
+  that is not a city market location (wild, mists, or an unknown cluster)
+  invalidates the learned city, so orders from the new zone are buffered instead
+  of being written to the city you just left.
 
 This is a known, documented behavior (not a decode fault): the app logs
 `dropping market orders: no order resolved to a location` on each dropped

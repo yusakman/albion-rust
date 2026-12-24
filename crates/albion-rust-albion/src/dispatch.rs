@@ -73,9 +73,11 @@ impl Dispatcher {
     }
 
     /// Pin the session location and emit any market orders deferred while the
-    /// location was unknown (used by the operator's city override).
+    /// location was unknown (used by the operator's city override). A pinned
+    /// location survives zone changes until another decoded location or a new
+    /// override replaces it.
     pub fn pin_location(&mut self, location: &str) -> Vec<Observation> {
-        self.state.set_location(location);
+        self.state.pin_location(location);
         self.flush_pending()
     }
 
@@ -129,7 +131,9 @@ impl Dispatcher {
                 self.flush_pending()
             }
             OP_CHANGE_CLUSTER if !is_request => {
-                self.state.apply_cluster_location(params);
+                if let Some(raw) = params.get(&0).and_then(value_as_string) {
+                    self.state.apply_change_cluster(&raw);
+                }
                 self.flush_pending()
             }
             OP_CLUSTER_LOCATION => {
@@ -296,21 +300,26 @@ impl Dispatcher {
         let session_location = self.state.location_id.clone();
         let mut observations = Vec::new();
         for pending in std::mem::take(&mut self.pending) {
-            let mut orders = pending.orders;
-            for order in &mut orders {
-                enrich_order(
-                    order,
-                    pending.source,
-                    pending.context.as_ref(),
-                    &session_location,
-                );
-                if order
-                    .location_id
-                    .as_deref()
-                    .is_some_and(|value| value.is_empty())
-                {
-                    order.location_id = Some(session_location.clone());
-                }
+            let orders: Vec<MarketOrder> = pending
+                .orders
+                .into_iter()
+                .filter_map(|mut order| {
+                    enrich_order(
+                        &mut order,
+                        pending.source,
+                        pending.context.as_ref(),
+                        &session_location,
+                    );
+                    let location = order.location_id.as_deref().map(str::trim).unwrap_or("");
+                    if location.is_empty() {
+                        None
+                    } else {
+                        Some(order)
+                    }
+                })
+                .collect();
+            if orders.is_empty() {
+                continue;
             }
             let snapshot_hash = snapshot_hash(pending.source, self.state.server_id, &orders);
             if !self.dedup.observe(snapshot_hash.clone()) {
@@ -520,6 +529,14 @@ fn effective_code(params: &BTreeMap<u8, Value>, key: u8, fallback: u8) -> u16 {
         .and_then(value_as_u16)
         .map(normalize_code)
         .unwrap_or(u16::from(fallback))
+}
+
+fn value_as_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Bytes(bytes) | Value::ByteArray(bytes) => String::from_utf8(bytes.clone()).ok(),
+        _ => None,
+    }
 }
 
 fn value_as_u16(value: &Value) -> Option<u16> {
@@ -860,6 +877,160 @@ mod tests {
         };
         assert_eq!(snapshot.orders.len(), 1);
         assert_eq!(snapshot.orders[0].location_id(), "4002");
+    }
+
+    #[test]
+    fn seeded_location_is_invalidated_by_non_city_zone() {
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.state_mut().seed(None, "Volosinov", "3008");
+        assert_eq!(dispatcher.state().location_id, "3008");
+
+        // A cluster query whose zone has no city id means the client left the
+        // seeded city; orders from the new zone must not be attributed to it.
+        let observations = dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                ),
+                (0, Value::String("ADCSEASON_12@2026".to_string())),
+            ]),
+        ));
+        assert!(observations.is_empty());
+        assert_eq!(dispatcher.state().location_id, "");
+        assert!(!dispatcher.state().is_valid_location());
+    }
+
+    #[test]
+    fn change_cluster_with_zone_without_city_invalidates_location() {
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.state_mut().set_location("3008");
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("ADCSEASON_12@2026".to_string())),
+            ]),
+        ));
+        assert_eq!(dispatcher.state().location_id, "");
+    }
+
+    #[test]
+    fn pinned_override_survives_zone_change() {
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.pin_location("3008");
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                ),
+                (0, Value::String("ADCSEASON_12@2026".to_string())),
+            ]),
+        ));
+        assert_eq!(dispatcher.state().location_id, "3008");
+    }
+
+    #[test]
+    fn deferred_orders_drop_stale_attribution_after_zone_leave() {
+        let mut dispatcher = Dispatcher::new();
+        let orders = Value::StringArray(vec![
+            r#"{"Id":1,"ItemTypeId":"T4_RELIC","UnitPriceSilver":100,"Amount":5,"AuctionType":"offer"}"#
+                .to_string(),
+        ]);
+        // Orders seen while the location is unknown are buffered.
+        assert!(
+            dispatcher
+                .handle(&response(
+                    1,
+                    BTreeMap::from([
+                        (
+                            PARAM_OPERATION_CODE,
+                            Value::Int64(i64::from(OP_AUCTION_GET_OFFERS)),
+                        ),
+                        (0, orders),
+                    ]),
+                ))
+                .is_empty()
+        );
+        // Leaving for a non-city zone must not attribute them.
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                ),
+                (0, Value::String("ADCSEASON_12@2026".to_string())),
+            ]),
+        ));
+        // A pin later attributes them to the pinned city.
+        let observations = dispatcher.pin_location("3008");
+        assert_eq!(observations.len(), 1);
+        let Observation::MarketOrders(snapshot) = &observations[0] else {
+            panic!("expected market orders");
+        };
+        assert_eq!(snapshot.orders[0].location_id(), "3008");
+    }
+
+    #[test]
+    fn deferred_orders_are_withheld_until_a_city_is_known() {
+        let mut dispatcher = Dispatcher::new();
+        let orders = Value::StringArray(vec![
+            r#"{"Id":1,"ItemTypeId":"T4_RELIC","UnitPriceSilver":100,"Amount":5,"AuctionType":"offer"}"#
+                .to_string(),
+        ]);
+        assert!(
+            dispatcher
+                .handle(&response(
+                    1,
+                    BTreeMap::from([
+                        (
+                            PARAM_OPERATION_CODE,
+                            Value::Int64(i64::from(OP_AUCTION_GET_OFFERS)),
+                        ),
+                        (0, orders.clone()),
+                    ]),
+                ))
+                .is_empty()
+        );
+        // A zone with no city id must not emit the deferred snapshot.
+        assert!(
+            dispatcher
+                .handle(&response(
+                    1,
+                    BTreeMap::from([
+                        (
+                            PARAM_OPERATION_CODE,
+                            Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                        ),
+                        (0, Value::String("ADCSEASON_12@2026".to_string())),
+                    ]),
+                ))
+                .is_empty()
+        );
+        // Once the city is learned, the deferred snapshot is attributed to it.
+        let observations = dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("5003".to_string())),
+            ]),
+        ));
+        assert_eq!(observations.len(), 1);
+        let Observation::MarketOrders(snapshot) = &observations[0] else {
+            panic!("expected market orders");
+        };
+        assert_eq!(snapshot.location_id, "5003");
+        assert_eq!(snapshot.orders[0].location_id(), "5003");
     }
 
     #[test]

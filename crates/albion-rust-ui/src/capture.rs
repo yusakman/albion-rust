@@ -340,7 +340,8 @@ fn consume(
         }
     };
     seed_session(&mut dispatcher, store.as_ref());
-    let mut applied_override: Option<String> = None;
+    let mut applied_override: Option<String> =
+        initial_location_override(&mut dispatcher, &location_override);
     let mut last_meta = Instant::now();
 
     loop {
@@ -421,6 +422,22 @@ fn consume(
     }
 
     persist_session(&store, &dispatcher);
+}
+
+/// Apply a location override that was already set when capture started, so a
+/// pinned city from the previous run is honoured from the first datagram.
+fn initial_location_override(
+    dispatcher: &mut albion_rust_albion::Dispatcher,
+    location_override: &Arc<Mutex<Option<String>>>,
+) -> Option<String> {
+    let current = location_override
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if let Some(location) = current.as_deref() {
+        let _ = dispatcher.pin_location(location);
+    }
+    current
 }
 
 /// Seed the dispatcher with the last persisted session. Best-effort: any decoded
@@ -558,5 +575,17 @@ mod tests {
             None,
         );
         assert_eq!(dispatcher.state().location_id, "3005");
+    }
+
+    #[test]
+    fn initial_override_pins_city_for_seeded_session() {
+        let mut dispatcher = albion_rust_albion::Dispatcher::new();
+        let shared = Arc::new(Mutex::new(Some("3008".to_string())));
+        assert_eq!(
+            initial_location_override(&mut dispatcher, &shared).as_deref(),
+            Some("3008")
+        );
+        assert_eq!(dispatcher.state().location_id, "3008");
+        assert!(dispatcher.state().location_is_pinned());
     }
 }

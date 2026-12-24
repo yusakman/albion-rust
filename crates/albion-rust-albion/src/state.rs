@@ -21,6 +21,8 @@ pub struct SessionState {
     pub character_id: String,
     pub character_name: String,
     pub server_id: Option<ServerId>,
+    location_seeded: bool,
+    location_pinned: bool,
     contexts: HashMap<u64, RequestContext>,
     latest_context: Option<RequestContext>,
     history_contexts: HashMap<u64, HistoryRequest>,
@@ -61,6 +63,85 @@ impl SessionState {
         new_session
     }
 
+    /// True when the current location is only the one restored from a previous
+    /// run and has not been confirmed by a decoded message yet.
+    #[must_use]
+    pub fn location_is_seeded_only(&self) -> bool {
+        self.location_seeded && !self.location_pinned && !self.location_id.is_empty()
+    }
+
+    /// True when the current location was pinned by the operator's override and
+    /// must not be invalidated by zone changes.
+    #[must_use]
+    pub fn location_is_pinned(&self) -> bool {
+        self.location_pinned
+    }
+
+    /// Clear the session location so market orders are withheld instead of
+    /// being attributed to a stale city. A pinned override is kept.
+    pub fn clear_location(&mut self) {
+        if self.location_pinned {
+            return;
+        }
+        self.location_id.clear();
+        self.location_string.clear();
+        self.location_seeded = false;
+    }
+
+    /// Learn the location from a zone/cluster signal (`raw` may be a bare zone
+    /// id or `"<location>@<cluster>"`).
+    ///
+    /// When the signal resolves to a known location id it replaces the session
+    /// location; when it names a zone that is not a city market location (wild,
+    /// mists, or an unknown cluster), a seeded or previously learned city is
+    /// invalidated instead of being reused, because city market orders ship
+    /// `LocationId:null` and would otherwise be written to the wrong city.
+    pub fn apply_zone_location(&mut self, raw: &str) -> bool {
+        let location = normalize_location_id(raw);
+        if !location.is_empty() {
+            let changed = self.location_id != location;
+            self.store_location(&location, raw);
+            return changed;
+        }
+        let had_location = self.has_unpinned_location();
+        self.clear_location();
+        had_location
+    }
+
+    /// Apply a zone/cluster signal that names the zone as `"<location>@<cluster>"`
+    /// (or an island form); a zone that resolves to no city invalidates the
+    /// current location.
+    pub fn apply_cluster_zone(&mut self, raw: &str) -> bool {
+        let location = location_from_cluster_param(raw);
+        if !location.is_empty() {
+            let changed = self.location_id != location;
+            self.store_location(&location, raw);
+            return changed;
+        }
+        let had_location = self.has_unpinned_location();
+        self.clear_location();
+        had_location
+    }
+
+    fn has_unpinned_location(&self) -> bool {
+        !self.location_id.is_empty() && !self.location_pinned
+    }
+
+    fn store_location(&mut self, location: &str, raw: &str) {
+        self.location_id = location.to_string();
+        self.location_string = raw.trim().to_string();
+        self.location_seeded = false;
+        self.location_pinned = false;
+    }
+
+    /// Apply a zone response from `opChangeCluster` (`param 0` is the new zone).
+    ///
+    /// A numeric/special location replaces the session location; a non-location
+    /// zone id (e.g. `"0000"` wild, or an island uuid) invalidates a stale one.
+    pub fn apply_change_cluster(&mut self, raw: &str) -> bool {
+        self.apply_cluster_zone(raw)
+    }
+
     /// Clear request contexts that are only valid within one game session.
     ///
     /// Called on a new Join, a server change, or a Photon challenge change; the
@@ -78,17 +159,18 @@ impl SessionState {
         params: &std::collections::BTreeMap<u8, Value>,
     ) {
         if let Some(zone) = params.get(&0).and_then(value_as_string) {
-            self.set_location(&zone);
+            self.apply_zone_location(&zone);
         }
     }
 
     /// Apply the cluster/location query (`param 0` = `"<location>@<cluster>"`).
+    ///
+    /// A cluster query names the *current* zone. When the zone head is not a
+    /// city location (wild, mists, or an unknown cluster) the city is left, so
+    /// a seeded/stale city location is invalidated rather than reused.
     pub fn apply_cluster_location(&mut self, params: &std::collections::BTreeMap<u8, Value>) {
         if let Some(raw) = params.get(&0).and_then(value_as_string) {
-            let location = location_from_cluster_param(&raw);
-            if !location.is_empty() {
-                self.set_location(&location);
-            }
+            self.apply_cluster_zone(&raw);
         }
     }
 
@@ -107,6 +189,7 @@ impl SessionState {
         }
         if !location.is_empty() {
             self.set_location(location);
+            self.location_seeded = true;
         }
     }
 
@@ -116,6 +199,20 @@ impl SessionState {
         if !location.is_empty() {
             self.location_id = location;
             self.location_string = raw.trim().to_string();
+            self.location_seeded = false;
+            self.location_pinned = false;
+        }
+    }
+
+    /// Pin the session location from the operator's override. Pinned locations
+    /// are not invalidated by zone changes.
+    pub fn pin_location(&mut self, raw: &str) {
+        let location = normalize_location_id(raw);
+        if !location.is_empty() {
+            self.location_id = location;
+            self.location_string = raw.trim().to_string();
+            self.location_seeded = false;
+            self.location_pinned = true;
         }
     }
 
@@ -221,12 +318,28 @@ fn location_from_cluster_param(raw: &str) -> String {
     if !whole.is_empty() {
         return whole;
     }
+    if let Some(uuid) = island_uuid(raw) {
+        return format!("@ISLAND@{uuid}");
+    }
     if let Some((head, _)) = raw.split_once('@')
+        && !head.is_empty()
         && !head.starts_with('@')
     {
         return normalize_location_id(head);
     }
     String::new()
+}
+
+/// Extract the UUID from an `@ISLAND@<uuid>` / `@island@<uuid>` value.
+fn island_uuid(raw: &str) -> Option<&str> {
+    let lower = raw.to_ascii_lowercase();
+    let index = lower.find("@island@")?;
+    let candidate = &raw[index + "@island@".len()..];
+    (candidate.len() == 36
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-'))
+    .then_some(candidate)
 }
 
 fn value_as_string(value: &Value) -> Option<String> {
@@ -317,10 +430,56 @@ mod tests {
         let mut state = SessionState::new();
         state.apply_cluster_location(&params(&[(0, Value::String("3005@2026".to_string()))]));
         assert_eq!(state.location_id, "3005");
+        // A different zone (even one whose head is not a city) replaces the
+        // previous location; an unresolvable zone invalidates it.
         state.apply_cluster_location(&params(&[(
             0,
             Value::String("ADCSEASON_12@2026".to_string()),
         )]));
+        assert_eq!(state.location_id, "");
+    }
+
+    #[test]
+    fn zone_signal_invalidates_seeded_city() {
+        let mut state = SessionState::new();
+        state.seed(None, "Volosinov", "3008");
+        assert!(state.location_is_seeded_only());
+        // Leaving the city for a zone with no known city id must not keep the
+        // stale city, otherwise Brecilien orders would be written to Martlock.
+        assert!(state.apply_cluster_zone("ADCSEASON_12@2026"));
+        assert_eq!(state.location_id, "");
+        assert!(!state.is_valid_location());
+    }
+
+    #[test]
+    fn zone_signal_replaces_learned_city() {
+        let mut state = SessionState::new();
+        state.set_location("3008");
+        assert!(state.apply_zone_location("4002"));
+        assert_eq!(state.location_id, "4002");
+        // A different zone with no city id clears the previous city.
+        assert!(state.apply_cluster_zone("ADCSEASON_12@2026"));
+        assert_eq!(state.location_id, "");
+        assert!(state.apply_zone_location("5003"));
+        assert_eq!(state.location_id, "5003");
+    }
+
+    #[test]
+    fn zone_signal_keeps_pinned_override() {
+        let mut state = SessionState::new();
+        state.pin_location("3008");
+        assert!(state.location_is_pinned());
+        assert!(!state.apply_cluster_zone("ADCSEASON_12@2026"));
+        assert_eq!(state.location_id, "3008");
+    }
+
+    #[test]
+    fn cluster_zone_invalidates_when_zone_is_not_a_city() {
+        let mut state = SessionState::new();
+        state.seed(None, "", "3008");
+        assert!(state.apply_cluster_zone("ADCSEASON_12@2026"));
+        assert_eq!(state.location_id, "");
+        assert!(state.apply_cluster_zone("3005@2026"));
         assert_eq!(state.location_id, "3005");
     }
 

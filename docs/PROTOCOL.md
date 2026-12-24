@@ -137,6 +137,13 @@ session): 11,268 / 11,298 frames decoded, `failed_frames=30`, 0 encrypted.
   JSON `null`** (values depend on the game build), so all such fields must be
   parsed null-tolerantly; item identity then comes from the order when present or
   from the matching request context.
+- **Session location invalidation**: a zone/cluster signal that does not resolve
+  to a city market location (wild, mists, or an unknown cluster — e.g. a
+  `opChangeCluster`/`opClusterLocation` value whose `@`-head is not a numeric or
+  special location id) invalidates the learned/seeded session location. The stale
+  city is cleared and market orders are buffered until a city is learned again
+  or the operator pins one, instead of being attributed to the last city. An
+  operator-pinned location (location override) is exempt and survives zone changes.
 - Market-order responses appear on op `81` (offers), `82` (requests), and `83`
   (buy offer); all carry the order array at `param 0`. Which array arrives is not
   guaranteed by op code, so treat any response with a `[]string` at `param 0` as
