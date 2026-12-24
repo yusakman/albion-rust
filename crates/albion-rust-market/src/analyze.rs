@@ -34,6 +34,8 @@ pub struct Flip {
 /// - `instant_buy`: cheapest sell listing across cities (buy now, instantly).
 /// - `sell`: city with the highest sell listing (list here).
 /// - `flip`: buy at the cheapest listing, sell at the highest listing.
+/// - `instant_flip`: buy the cheapest listing now and sell straight into the
+///   highest buy order, so both legs fill immediately.
 #[derive(Debug, Clone, Default)]
 pub struct Recommendation {
     pub buy_order: Option<CityPrice>,
@@ -42,6 +44,7 @@ pub struct Recommendation {
     pub sell: Option<CityPrice>,
     pub spread: Option<i64>,
     pub flip: Option<Flip>,
+    pub instant_flip: Option<Flip>,
 }
 
 /// Compute recommendations for `board`, using `tax` for the flip net profit.
@@ -75,29 +78,16 @@ pub fn analyze(board: &Board, tax: TaxConfig) -> Recommendation {
         _ => None,
     };
 
-    let flip = match (&instant_buy, &sell) {
-        (Some(buy), Some(sell)) if buy.city != sell.city => {
-            let gross = sell.price - buy.price;
-            let fees = tax.fee_on(sell.price);
-            let net = gross - fees;
-            let margin_pct = if buy.price > 0 {
-                net as f64 / buy.price as f64 * 100.0
-            } else {
-                0.0
-            };
-            (net > 0).then(|| Flip {
-                buy_city: buy.city.clone(),
-                buy_price: buy.price,
-                sell_city: sell.city.clone(),
-                sell_price: sell.price,
-                gross,
-                fees,
-                net,
-                margin_pct,
-            })
-        }
-        _ => None,
-    };
+    let flip = build_flip(&instant_buy, &sell, tax);
+
+    let highest_bid = board
+        .quotes
+        .iter()
+        .filter_map(|quote| quote.quote.best_bid.map(|price| (quote, price)))
+        .max_by_key(|(_, price)| *price)
+        .map(|(quote, price)| city_price(quote, price, quote.quote.best_bid_at));
+
+    let instant_flip = build_flip(&instant_buy, &highest_bid, tax);
 
     Recommendation {
         buy_order,
@@ -106,7 +96,35 @@ pub fn analyze(board: &Board, tax: TaxConfig) -> Recommendation {
         sell,
         spread,
         flip,
+        instant_flip,
     }
+}
+
+fn build_flip(buy: &Option<CityPrice>, sell: &Option<CityPrice>, tax: TaxConfig) -> Option<Flip> {
+    let (Some(buy), Some(sell)) = (buy, sell) else {
+        return None;
+    };
+    if buy.city == sell.city {
+        return None;
+    }
+    let gross = sell.price - buy.price;
+    let fees = tax.fee_on(sell.price);
+    let net = gross - fees;
+    let margin_pct = if buy.price > 0 {
+        net as f64 / buy.price as f64 * 100.0
+    } else {
+        0.0
+    };
+    (net > 0).then(|| Flip {
+        buy_city: buy.city.clone(),
+        buy_price: buy.price,
+        sell_city: sell.city.clone(),
+        sell_price: sell.price,
+        gross,
+        fees,
+        net,
+        margin_pct,
+    })
 }
 
 fn city_price(quote: &CityQuote, price: i64, at: Option<i64>) -> CityPrice {
@@ -126,6 +144,7 @@ mod tests {
     fn city(name: &str, bid: Option<i64>, ask: Option<i64>) -> CityQuote {
         CityQuote {
             city: name.to_string(),
+            location_id: String::new(),
             quote: Quote {
                 best_bid: bid,
                 best_bid_at: bid.map(|_| 1_000),
@@ -194,12 +213,61 @@ mod tests {
     }
 
     #[test]
+    fn instant_flip_on_the_best_price_board_uses_the_bid_not_the_ask() {
+        let board = board(vec![
+            city("Brecilien", Some(7_503), Some(7_595)),
+            city("Bridgewatch", Some(7_757), Some(8_998)),
+            city("Caerleon", Some(6_505), Some(7_771)),
+            city("Fort Sterling", Some(7_521), Some(9_975)),
+            city("Lymhurst", Some(8_516), Some(9_927)),
+            city("Martlock", Some(7_576), Some(8_187)),
+            city("Thetford", Some(8_490), Some(9_840)),
+        ]);
+        let rec = analyze(&board, TaxConfig::premium());
+        let flip = rec.instant_flip.expect("instant flip");
+        assert_eq!(flip.buy_city, "Brecilien");
+        assert_eq!(flip.buy_price, 7_595);
+        assert_eq!(flip.sell_city, "Lymhurst");
+        assert_eq!(flip.sell_price, 8_516);
+        assert_eq!(flip.gross, 921);
+        assert_eq!(flip.fees, 554); // 8516 * 6.5% = 553.54 -> 554
+        assert_eq!(flip.net, 367);
+    }
+
+    #[test]
+    fn instant_flip_buys_cheapest_ask_and_sells_into_highest_bid() {
+        let board = board(vec![
+            city("Thetford", Some(80), Some(92)),
+            city("Martlock", Some(104), Some(110)),
+        ]);
+        let rec = analyze(&board, TaxConfig::premium());
+        let flip = rec.instant_flip.expect("instant flip");
+        assert_eq!(flip.buy_city, "Thetford");
+        assert_eq!(flip.buy_price, 92);
+        assert_eq!(flip.sell_city, "Martlock");
+        assert_eq!(flip.sell_price, 104);
+        assert_eq!(flip.gross, 12);
+        assert_eq!(flip.fees, 7); // 104 * 6.5% = 6.76 -> 7
+        assert_eq!(flip.net, 5);
+    }
+
+    #[test]
+    fn instant_flip_needs_profitable_bid_spread() {
+        let board = board(vec![
+            city("Thetford", Some(80), Some(92)),
+            city("Martlock", Some(64), Some(110)),
+        ]);
+        assert!(analyze(&board, TaxConfig::premium()).instant_flip.is_none());
+    }
+
+    #[test]
     fn empty_board_yields_nothing() {
         let rec = analyze(&board(vec![]), TaxConfig::premium());
         assert!(rec.buy_order.is_none());
         assert!(rec.instant_buy.is_none());
         assert!(rec.sell.is_none());
         assert!(rec.flip.is_none());
+        assert!(rec.instant_flip.is_none());
         assert!(rec.spread.is_none());
     }
 }

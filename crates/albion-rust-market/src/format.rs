@@ -10,6 +10,16 @@ use crate::board::{Board, TaxConfig};
 /// `now` is the current time in unix millis, used for the per-city age column.
 #[must_use]
 pub fn format_share(board: &Board, tax: TaxConfig, now: i64) -> String {
+    format_share_with(board, tax, now, false)
+}
+
+/// Render a copy-pasteable summary of `board`, choosing which flip to show.
+///
+/// With `use_buy_order` the "Best flip" line reports the instant flip (buy the
+/// cheapest listing, sell straight into the highest buy order) instead of the
+/// list-and-wait flip.
+#[must_use]
+pub fn format_share_with(board: &Board, tax: TaxConfig, now: i64, use_buy_order: bool) -> String {
     let rec = analyze(board, tax);
     let mut out = String::new();
 
@@ -56,7 +66,12 @@ pub fn format_share(board: &Board, tax: TaxConfig, now: i64) -> String {
             let _ = writeln!(out, "Sell here     = -");
         }
     }
-    match &rec.flip {
+    let flip = if use_buy_order {
+        rec.instant_flip.as_ref()
+    } else {
+        rec.flip.as_ref()
+    };
+    match flip {
         Some(flip) => {
             let _ = writeln!(
                 out,
@@ -152,6 +167,7 @@ mod tests {
     fn city(name: &str, ask: Option<i64>, bid: Option<i64>) -> CityQuote {
         CityQuote {
             city: name.to_string(),
+            location_id: String::new(),
             quote: Quote {
                 best_bid: bid,
                 best_bid_at: bid.map(|_| 1_000_000),
@@ -211,6 +227,31 @@ mod tests {
         assert!(text.contains("Buy order low = -"));
         assert!(text.contains("Best flip     = - (no profitable spread)"));
         assert!(text.contains("Thetford | - | - | -"));
+    }
+
+    #[test]
+    fn share_uses_buy_order_bid_for_instant_flip() {
+        let board = Board::from_quotes(
+            "T4_SOUL",
+            1,
+            0,
+            ServerId::Asia,
+            BoardSource::Merged,
+            2_000_000,
+            vec![
+                city("Thetford", Some(392), Some(300)),
+                city("Caerleon", Some(170), Some(160)),
+                city("Martlock", Some(400), Some(235)),
+                city("Lymhurst", Some(250), Some(900)),
+            ],
+        );
+        let text = format_share_with(&board, TaxConfig::premium(), 2_000_000, true);
+        assert!(
+            text.contains("Best flip     = buy Caerleon 170 \u{2192} sell Lymhurst 900"),
+            "{text}"
+        );
+        let text = format_share_with(&board, TaxConfig::premium(), 2_000_000, false);
+        assert!(text.contains("Best flip     = buy Caerleon 170 \u{2192} sell Martlock 400"));
     }
 
     #[test]

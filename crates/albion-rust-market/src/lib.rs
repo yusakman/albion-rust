@@ -18,7 +18,7 @@ pub use board::{Board, BoardSource, CityQuote, Quote, TaxConfig};
 pub use build::{
     BoardQuery, BuiltBoard, MarketError, PriceSource, build_board, build_board_with_store,
 };
-pub use format::{format_share, quality_name};
+pub use format::{format_share, format_share_with, quality_name};
 pub use locations::{city_name, city_or_raw};
 pub use price_check::{PriceRow, price_check};
 pub use source::{local_quotes, quotes_from_cached, quotes_from_prices, wire_to_silver};
@@ -35,11 +35,12 @@ pub const DEFAULT_CITIES: [&str; 6] = [
 
 /// Default age after which a local observation stops counting as a live price.
 ///
-/// Market orders are re-seen every time a city's market is opened, so a row
-/// whose newest observation is older than this was almost certainly delisted.
-/// Half a day hides a previous session's prices while still covering a long
-/// play session; pass a different window (or 0 to disable) where needed.
-pub const DEFAULT_MAX_LOCAL_AGE: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+/// Zero (the default) keeps every latest observation so the Best-price board
+/// matches the Price Checker, which also shows all locally stored orders. The
+/// store already resolves the newest snapshot per location/side, so an old row
+/// is the most recent thing seen for that location rather than a stale copy of
+/// a newer one. Set a non-zero window where hiding old cities is wanted.
+pub const DEFAULT_MAX_LOCAL_AGE: std::time::Duration = std::time::Duration::ZERO;
 
 /// AODP `@N` suffix for an enchanted item id (0 enchant has no suffix).
 #[must_use]

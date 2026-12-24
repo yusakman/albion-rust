@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use albion_rust_core::ServerId;
 use albion_rust_core::clock::unix_millis;
 use albion_rust_market::{
-    Board, BoardQuery, DEFAULT_CITIES, PriceRow, PriceSource, TaxConfig, build_board, format_share,
+    Board, BoardQuery, PriceRow, PriceSource, TaxConfig, build_board, format_share_with,
     price_check, quality_name,
 };
 use albion_rust_store::{Favorite, Store, StoredOrder};
@@ -26,6 +26,12 @@ use crate::capture::{CaptureController, CapturedItem};
 use crate::icons::{IconCache, icon_cell};
 use crate::media::{MediaReceiver, media_channel};
 use crate::names::NameCache;
+
+/// Store fingerprint last seen by the expensive queries. A cheap poll compares
+/// against `Store::data_version` and only re-runs the searches / price checks
+/// when the store actually changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct DataVersion(Option<i64>);
 
 /// Maximum rows fetched per poll.
 const SNAPSHOT_LIMIT: i64 = 1000;
@@ -99,11 +105,11 @@ struct BestPanel {
     server: ServerId,
     cities: String,
     premium: bool,
+    use_buy_order_flip: bool,
     loading: bool,
     error: Option<String>,
     warning: Option<String>,
     board: Option<Board>,
-    share: String,
     receiver: Option<Receiver<FetchResult>>,
     live: bool,
     needs_refresh: bool,
@@ -123,11 +129,11 @@ impl BestPanel {
             server: ServerId::Asia,
             cities: String::new(),
             premium: true,
+            use_buy_order_flip: false,
             loading: false,
             error: None,
             warning: None,
             board: None,
-            share: String::new(),
             receiver: None,
             live: true,
             needs_refresh: true,
@@ -147,6 +153,15 @@ impl BestPanel {
         } else {
             TaxConfig::free_to_play()
         }
+    }
+
+    /// The share text for the current board and toggles.
+    fn share_text(&self) -> String {
+        let Some(board) = self.board.as_ref() else {
+            return String::new();
+        };
+        let now = unix_millis(std::time::SystemTime::now());
+        format_share_with(board, self.tax(), now, self.use_buy_order_flip)
     }
 }
 
@@ -276,6 +291,9 @@ struct App {
     poll_interval: Duration,
     last_poll: Instant,
     dirty: bool,
+    /// `data_version()` the expensive queries (snapshot, searches, price
+    /// checks) were last run against.
+    data_version: DataVersion,
     active_tab: Tab,
     item_query: String,
     location_filter: Option<String>,
@@ -321,6 +339,7 @@ impl App {
             poll_interval: options.poll_interval,
             last_poll: Instant::now() - options.poll_interval,
             dirty: false,
+            data_version: DataVersion::default(),
             active_tab: Tab::Price,
             item_query: String::new(),
             location_filter: None,
@@ -363,7 +382,9 @@ impl App {
         app
     }
 
-    /// Re-query the store for the current filters and session/queue summary.
+    /// Poll cycle: always read the cheap summary, and only re-run the expensive
+    /// item queries when something changed (explicit `dirty`, a fresh capture
+    /// generation, or a new `store.data_version()`).
     fn refresh(&mut self) {
         self.last_poll = Instant::now();
         let Some(store) = self.store.as_ref() else {
@@ -373,20 +394,24 @@ impl App {
             ));
             return;
         };
+        let version = DataVersion(Some(store.data_version()));
+        self.refresh_cheap();
 
-        let item_query = self.item_query.trim();
-        let item = (!item_query.is_empty()).then_some(item_query);
-        let location = self.location_filter.as_deref();
-        match store.latest_orders_filtered(item, location, SNAPSHOT_LIMIT) {
-            Ok(rows) => {
-                self.orders = rows;
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error.to_string()),
+        let changed = self.dirty || version != self.data_version;
+        if !changed {
+            return;
         }
+        self.dirty = false;
+        self.data_version = version;
+        self.refresh_expensive();
+    }
 
-        self.locations = store.distinct_locations().unwrap_or_default();
-
+    /// Session meta, counts, queue diagnostics and the latest gold price: cheap
+    /// indexed reads done on every poll so the header and side panel stay live.
+    fn refresh_cheap(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
         let character = store.get_meta("last_character").ok().flatten();
         let location_meta = store.get_meta("last_location").ok().flatten();
         let valid_location = location_meta
@@ -416,6 +441,27 @@ impl App {
         if let Some(queue) = self.queue.as_ref() {
             self.queue_diag = queue.diagnostics().ok();
         }
+    }
+
+    /// The snapshot table, item searches, selected-item price check and every
+    /// favorite's cross-city best: only re-run when data or filters changed.
+    fn refresh_expensive(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+
+        let item_query = self.item_query.trim();
+        let item = (!item_query.is_empty()).then_some(item_query);
+        let location = self.location_filter.as_deref();
+        match store.latest_orders_filtered(item, location, SNAPSHOT_LIMIT) {
+            Ok(rows) => {
+                self.orders = rows;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+
+        self.locations = store.distinct_locations().unwrap_or_default();
 
         self.refresh_price();
         self.refresh_best_search();
@@ -435,8 +481,8 @@ impl App {
     }
 
     /// Re-run the price-checker search + row aggregation from the local store.
-    /// Cheap (indexed by item), so it runs on every poll to keep the table and
-    /// the favorites list live as new captures land.
+    /// Called from [`Self::refresh_expensive`], so it only runs when the store
+    /// or the filters changed.
     fn refresh_price(&mut self) {
         let Some(store) = self.store.as_ref() else {
             return;
@@ -529,28 +575,33 @@ impl eframe::App for App {
             self.names.poll(&media_results);
         }
         let media_busy = self.icons.is_busy() || self.names.is_busy();
+        let fetch_was_pending = self.best.loading;
         self.poll_best_fetch();
         #[cfg(feature = "live")]
         {
             self.capture.tick();
             let generation = self.capture.status().generation();
             if generation != self.generation {
+                let first = self.generation == 0;
                 self.generation = generation;
-                self.dirty = true;
-                self.best.needs_refresh = true;
+                if !first {
+                    self.dirty = true;
+                    self.best.needs_refresh = true;
+                }
                 self.live_item = self.capture.status().last_item();
             }
         }
         self.maybe_auto_best();
         if self.dirty || self.last_poll.elapsed() >= self.poll_interval {
-            self.dirty = false;
             self.refresh();
         }
-        ui.ctx().request_repaint_after(if media_busy {
-            Duration::from_millis(250)
+        if media_busy || self.best.loading {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else if self.dirty || self.best.needs_refresh || fetch_was_pending {
+            ui.ctx().request_repaint();
         } else {
-            self.poll_interval
-        });
+            ui.ctx().request_repaint_after(self.poll_interval);
+        }
 
         egui::Panel::top("header").show(ui, |ui| self.header(ui));
         egui::Panel::top("capture_bar").show(ui, |ui| self.capture_bar(ui));
@@ -757,8 +808,6 @@ impl App {
         self.best.loading = false;
         match result {
             Ok((board, warning)) => {
-                let now = unix_millis(std::time::SystemTime::now());
-                self.best.share = format_share(&board, self.best.tax(), now);
                 self.best.warning = warning;
                 self.best.board = Some(board);
                 self.best.error = None;
@@ -770,10 +819,7 @@ impl App {
     fn start_best_fetch(&mut self, ctx: egui::Context) {
         let raw = self.best.cities.trim();
         let cities: Vec<String> = if raw.is_empty() {
-            DEFAULT_CITIES
-                .iter()
-                .map(|city| (*city).to_string())
-                .collect()
+            Vec::new()
         } else {
             raw.split(',')
                 .map(str::trim)
@@ -888,10 +934,17 @@ impl App {
                 }
             });
         ui.add_space(4.0);
-        ui.label("Cities (comma-separated; blank = royals + Brecilien)");
+        ui.label("Cities (comma-separated; blank = all locations)");
         ui.text_edit_singleline(&mut self.best.cities);
         ui.add_space(4.0);
         ui.checkbox(&mut self.best.premium, "Premium (4% sales tax)");
+        ui.checkbox(
+            &mut self.best.use_buy_order_flip,
+            "Use buy order price for Best flip",
+        )
+        .on_hover_text(
+            "Best flip = buy the cheapest sell order, sell straight into the highest buy order",
+        );
         ui.add_space(4.0);
         if ui
             .checkbox(&mut self.best.live, "Live (auto-refresh from capture)")
@@ -924,8 +977,9 @@ impl App {
         {
             self.start_best_fetch(ui.ctx().clone());
         }
-        if !self.best.share.is_empty() && ui.button("Copy for chat").clicked() {
-            ui.ctx().copy_text(self.best.share.clone());
+        let share = self.best.share_text();
+        if !share.is_empty() && ui.button("Copy for chat").clicked() {
+            ui.ctx().copy_text(share);
         }
 
         if let Some(error) = self.best.error.as_deref() {
@@ -967,18 +1021,17 @@ impl App {
             let heading = format!("{heading} — {}", quality_name(self.best.quality));
             ui.label(egui::RichText::new(heading).strong())
                 .on_hover_text(item.as_str());
-            if !self.best.share.is_empty() && ui.button("Copy for chat").clicked() {
-                ui.ctx().copy_text(self.best.share.clone());
+            let share = self.best.share_text();
+            if !share.is_empty() && ui.button("Copy for chat").clicked() {
+                ui.ctx().copy_text(share);
             }
         });
         ui.separator();
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(&self.best.share).monospace())
-                        .selectable(true),
-                );
+                let share = self.best.share_text();
+                ui.add(egui::Label::new(egui::RichText::new(&share).monospace()).selectable(true));
             });
     }
 
@@ -1144,11 +1197,16 @@ impl App {
     }
 
     /// Draw an item icon into a fixed-size cell using the background cache.
+    ///
+    /// Always allocates the cell so a grid row keeps the same column count
+    /// whether or not icons are enabled (`icon_cell` draws an empty placeholder
+    /// when there is no texture).
     fn item_icon(&mut self, ui: &mut egui::Ui, item: &str, quality: i64, enchant: i64) {
-        if !self.icons.is_enabled() {
-            return;
-        }
-        let texture = self.icons.texture(item, quality, enchant);
+        let texture = if self.icons.is_enabled() {
+            self.icons.texture(item, quality, enchant)
+        } else {
+            None
+        };
         match texture {
             Some(texture) => icon_cell(ui, Some(&texture)),
             None => icon_cell(ui, None),
@@ -1568,5 +1626,123 @@ mod tests {
         assert_eq!(age_label(now - 120_000, now).0, "2m");
         assert_eq!(age_label(now - 7_200_000, now).0, "2h");
         assert_eq!(age_label(now - 172_800_000, now).0, "2d");
+    }
+
+    fn test_app(store: Store, ctx: &egui::Context) -> App {
+        let mut app = {
+            let (sender, receiver) = media_channel();
+            let media_config = albion_rust_core::config::UiConfig::default();
+            App {
+                store: Some(store),
+                queue: None,
+                db_path: PathBuf::new(),
+                poll_interval: Duration::from_secs(5),
+                last_poll: Instant::now(),
+                dirty: false,
+                data_version: DataVersion::default(),
+                active_tab: Tab::Price,
+                item_query: String::new(),
+                location_filter: None,
+                orders: Vec::new(),
+                locations: Vec::new(),
+                session: Session::default(),
+                counts: Counts::default(),
+                gold_latest: None,
+                queue_diag: None,
+                best: BestPanel::new(),
+                price: PricePanel::new(),
+                icons: IconCache::new(&media_config, sender.clone()),
+                names: NameCache::new(&media_config, sender),
+                media: receiver,
+                error: None,
+                #[cfg(feature = "live")]
+                location_override: String::new(),
+                ctx: ctx.clone(),
+                #[cfg(feature = "live")]
+                generation: 0,
+                #[cfg(feature = "live")]
+                live_item: None,
+                #[cfg(feature = "live")]
+                capture: CaptureController::new("", "", PathBuf::new()),
+            }
+        };
+        app.refresh();
+        app
+    }
+
+    #[test]
+    fn expensive_queries_run_only_when_the_store_changes() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        assert_eq!(app.counts.orders, 0);
+        let version = app.data_version;
+        assert!(version.0.is_some());
+
+        app.refresh();
+        assert_eq!(app.data_version, version);
+
+        app.store
+            .as_ref()
+            .expect("store")
+            .set_meta("last_character", "Tester")
+            .expect("meta");
+        app.refresh();
+        assert_eq!(app.session.character.as_deref(), Some("Tester"));
+        assert_eq!(app.data_version, version, "meta writes are cheap-only");
+
+        app.dirty = true;
+        app.refresh();
+        assert!(!app.dirty);
+        assert_eq!(app.data_version, version);
+    }
+
+    #[test]
+    fn new_observations_refresh_the_expensive_queries() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        let version = app.data_version;
+
+        let observation = albion_rust_albion::Observation::MarketOrders(
+            albion_rust_albion::MarketOrdersObservation {
+                source: albion_rust_albion::AuctionSource::Offers,
+                server_id: Some(ServerId::Asia),
+                location_id: "4002".to_string(),
+                context: None,
+                snapshot_hash: "hash-1".to_string(),
+                orders: vec![albion_rust_albion::MarketOrder {
+                    id: 1,
+                    item_type_id: "T4_BAG".to_string(),
+                    item_group_type_id: None,
+                    location_id: Some("4002".to_string()),
+                    quality_level: Some(1),
+                    enchantment_level: Some(0),
+                    unit_price_silver: 100_000,
+                    amount: 3,
+                    auction_type: "offer".to_string(),
+                    expires: None,
+                    distance_fee: None,
+                    total_price_silver: None,
+                    tier: None,
+                    is_finished: None,
+                    seller_character_id: None,
+                    seller_name: None,
+                }],
+            },
+        );
+        let stored = app
+            .store
+            .as_mut()
+            .expect("store")
+            .insert_observations(&[observation], 1_700_000_000_000)
+            .expect("insert");
+        assert_eq!(stored, 1);
+
+        app.refresh();
+        assert_ne!(app.data_version, version);
+        assert_eq!(app.counts.orders, 1);
+        assert_eq!(app.orders.len(), 1);
+        assert_eq!(app.orders[0].item_type_id, "T4_BAG");
     }
 }
