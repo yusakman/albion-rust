@@ -9,7 +9,7 @@ use albion_rust_store::{AodpPriceRecord, Store, StoreError};
 use thiserror::Error;
 
 use crate::board::{Board, BoardSource, CityQuote};
-use crate::source::{local_quotes, quotes_from_cached};
+use crate::source::{local_quotes, quotes_from_cached, stale_cities};
 
 /// Errors from [`build_board`].
 #[derive(Debug, Error)]
@@ -94,15 +94,7 @@ pub fn build_board_with_store(
     let aodp_id = crate::enchanted_id(base_id, enchantment_level);
 
     let mut warning = None;
-    let mut aodp_quotes = Vec::new();
-    if query.source != PriceSource::Local {
-        match fetch_aodp_quotes(store, query, &aodp_id, now) {
-            Ok(quotes) => aodp_quotes = quotes,
-            Err(error) => {
-                warning = Some(format!("AODP unavailable ({error}); using local data only"));
-            }
-        }
-    }
+    let mut aodp_quotes = fetch_aodp(store, query, &aodp_id, now, &mut warning);
 
     let local = if query.source != PriceSource::Aodp {
         let min_observed_at = (query.max_local_age > Duration::ZERO)
@@ -119,7 +111,46 @@ pub fn build_board_with_store(
         Vec::new()
     };
 
-    let board = match query.source {
+    let mut board = make_board(
+        query,
+        base_id,
+        enchantment_level,
+        now,
+        aodp_quotes.clone(),
+        &local,
+    );
+
+    // A board can merge a cached AODP side whose own date is a near-tie with
+    // the capture (second-granularity AODP dates vs millisecond captures), so
+    // a fresh capture can still lose. When a local capture beats the merged
+    // board, force one cache-bypassing AODP fetch and merge again; bounded to
+    // a single retry so a dead read API cannot spin.
+    if query.source == PriceSource::Auto && !stale_cities(&board, &local).is_empty() {
+        let mut retry_query = query.clone();
+        retry_query.no_cache = true;
+        let mut retry_warning = None;
+        let fresh = fetch_aodp(store, &retry_query, &aodp_id, now, &mut retry_warning);
+        if retry_warning.is_some() {
+            warning = retry_warning;
+        }
+        if !fresh.is_empty() {
+            aodp_quotes = fresh;
+            board = make_board(query, base_id, enchantment_level, now, aodp_quotes, &local);
+        }
+    }
+
+    Ok(BuiltBoard { board, warning })
+}
+
+fn make_board(
+    query: &BoardQuery,
+    base_id: &str,
+    enchantment_level: i64,
+    now: i64,
+    aodp_quotes: Vec<CityQuote>,
+    local: &[CityQuote],
+) -> Board {
+    match query.source {
         PriceSource::Aodp => Board::from_quotes(
             base_id,
             query.quality_level,
@@ -136,7 +167,7 @@ pub fn build_board_with_store(
             query.server,
             BoardSource::Local,
             now,
-            local,
+            local.to_vec(),
         ),
         PriceSource::Auto => Board::merge(
             base_id,
@@ -145,11 +176,28 @@ pub fn build_board_with_store(
             query.server,
             now,
             aodp_quotes,
-            local,
+            local.to_vec(),
         ),
-    };
+    }
+}
 
-    Ok(BuiltBoard { board, warning })
+fn fetch_aodp(
+    store: &Store,
+    query: &BoardQuery,
+    aodp_id: &str,
+    now: i64,
+    warning: &mut Option<String>,
+) -> Vec<CityQuote> {
+    if query.source == PriceSource::Local {
+        return Vec::new();
+    }
+    match fetch_aodp_quotes(store, query, aodp_id, now) {
+        Ok(quotes) => quotes,
+        Err(error) => {
+            *warning = Some(format!("AODP unavailable ({error}); using local data only"));
+            Vec::new()
+        }
+    }
 }
 
 fn fetch_aodp_quotes(
@@ -505,5 +553,66 @@ mod tests {
             .expect("build");
         assert_eq!(built.board.quotes.len(), 1);
         assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(91));
+    }
+
+    /// A fresh local capture must beat a cached AODP row whose own date is
+    /// slightly later, even while that AODP row is still inside the cache
+    /// freshness window. Regression for "Best price shows yesterday's numbers
+    /// although the Live tab just captured the item".
+    #[test]
+    fn newer_local_capture_beats_a_still_fresh_aodp_cache_entry() {
+        let mut store = Store::open_in_memory().expect("open");
+        // AODP says Martlock asks 500, dated 2026-12-24T10:30:00 UTC.
+        store
+            .upsert_aodp_prices(&[AodpPriceRecord {
+                server_id: 2,
+                item_type_id: "T4_RELIC".to_string(),
+                quality_level: 1,
+                location_id: "Martlock".to_string(),
+                sell_price_min: 500,
+                sell_price_min_date: Some("2026-12-24T10:30:00".to_string()),
+                buy_price_max: 0,
+                buy_price_max_date: None,
+                fetched_at: 1_800_000_000_000,
+            }])
+            .unwrap();
+        // A local capture is stamped 10:31 UTC - one minute newer.
+        let observed_at = 1_798_108_260_000;
+        store
+            .insert_observations(
+                &[Observation::MarketOrders(MarketOrdersObservation {
+                    source: AuctionSource::Offers,
+                    server_id: Some(ServerId::Asia),
+                    location_id: "3004".to_string(),
+                    context: None,
+                    snapshot_hash: "local".to_string(),
+                    orders: vec![MarketOrder {
+                        id: 1,
+                        item_type_id: "T4_RELIC".to_string(),
+                        location_id: Some("3004".to_string()),
+                        quality_level: Some(1),
+                        enchantment_level: Some(0),
+                        unit_price_silver: 3_740_000,
+                        amount: 1,
+                        auction_type: "offer".to_string(),
+                        ..Default::default()
+                    }],
+                })],
+                observed_at,
+            )
+            .unwrap();
+
+        let mut query = local_query("T4_RELIC", 1, 0);
+        query.source = PriceSource::Auto;
+        query.endpoint = Some("http://127.0.0.1:1".to_string());
+        query.timeout = Duration::from_millis(50);
+        let built = build_board_with_store(&store, &query, observed_at + 10_000).expect("build");
+        let martlock = built
+            .board
+            .quotes
+            .iter()
+            .find(|entry| entry.city == "Martlock")
+            .expect("martlock row");
+        assert_eq!(martlock.quote.cheapest_ask, Some(374));
     }
 }

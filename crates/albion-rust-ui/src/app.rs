@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use albion_rust_core::ServerId;
 use albion_rust_core::clock::unix_millis;
 use albion_rust_market::{
-    Board, BoardQuery, PriceRow, PriceSource, TaxConfig, build_board, format_share_with,
+    Board, BoardQuery, PriceRow, PriceSource, TaxConfig, build_board_with_store, format_share_with,
     price_check, quality_name,
 };
+
 use albion_rust_store::{Favorite, Store, StoredOrder};
 use albion_rust_upload::{Queue, QueueDiagnostics};
 use eframe::egui;
@@ -111,7 +112,19 @@ enum Tab {
     Live,
 }
 
-type FetchResult = Result<(Board, Option<String>), String>;
+/// Best-price board plus what the UI needs to know about the fetch.
+#[derive(Debug, Clone)]
+struct BestResult {
+    board: Board,
+    warning: Option<String>,
+    /// Item string the board was built for, so a late result never overwrites a
+    /// newer selection.
+    item: String,
+    /// `data_version` the local store had when the board was built.
+    local_version: i64,
+}
+
+type FetchResult = Result<BestResult, String>;
 
 #[derive(Debug)]
 struct BestPanel {
@@ -131,9 +144,11 @@ struct BestPanel {
     board: Option<Board>,
     receiver: Option<Receiver<FetchResult>>,
     live: bool,
+    local_only: bool,
     needs_refresh: bool,
     signature: String,
     last_auto: Option<Instant>,
+    local_version: Option<i64>,
 }
 
 impl BestPanel {
@@ -155,9 +170,11 @@ impl BestPanel {
             board: None,
             receiver: None,
             live: true,
+            local_only: false,
             needs_refresh: true,
             signature: String::new(),
             last_auto: None,
+            local_version: None,
         }
     }
 
@@ -552,22 +569,31 @@ impl App {
     }
 
     /// Auto-refresh the Best-price board when live mode is on and either the
-    /// query changed or fresh local data arrived. Debounced, and the AODP leg
-    /// reuses its cache, so this does not hammer the network.
+    /// query changed or fresh local data arrived.
+    ///
+    /// The fetch is keyed on the store's `data_version`, so a late result can
+    /// never mark the panel current while newer capture rows are already
+    /// waiting: if the version changed while the fetch was in flight, the
+    /// board is re-fetched instead of being silently left behind.
     fn maybe_auto_best(&mut self) {
         if !self.best.live || self.best.loading || self.best.receiver.is_some() {
             return;
         }
         let signature = format!(
-            "{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}",
             self.best.item.trim(),
             self.best.quality,
             self.best.enchant_level(),
             self.best.server.numeric(),
             self.best.cities.trim(),
+            self.best.local_only,
         );
         if signature != self.best.signature {
             self.best.signature = signature;
+            self.best.needs_refresh = true;
+        }
+        let version = self.data_version.0;
+        if version != self.best.local_version {
             self.best.needs_refresh = true;
         }
         if !self.best.needs_refresh || self.best.item.trim().is_empty() {
@@ -578,6 +604,7 @@ impl App {
             .last_auto
             .is_some_and(|last| last.elapsed() < Duration::from_millis(1500))
         {
+            self.ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
         self.best.needs_refresh = false;
@@ -826,10 +853,23 @@ impl App {
         self.best.receiver = None;
         self.best.loading = false;
         match result {
-            Ok((board, warning)) => {
-                self.best.warning = warning;
-                self.best.board = Some(board);
+            Ok(built) => {
+                self.best.warning = built.warning;
+                self.best.local_version = Some(built.local_version);
+                self.best.board = Some(built.board);
                 self.best.error = None;
+                let current = format!(
+                    "{}|{}|{}|{}|{}|{}",
+                    self.best.item.trim(),
+                    self.best.quality,
+                    self.best.enchant_level(),
+                    self.best.server.numeric(),
+                    self.best.cities.trim(),
+                    self.best.local_only,
+                );
+                if built.item != self.best.item.trim() || current != self.best.signature {
+                    self.best.needs_refresh = true;
+                }
             }
             Err(error) => self.best.error = Some(error),
         }
@@ -852,24 +892,42 @@ impl App {
             quality_level: self.best.quality,
             enchantment_level: self.best.enchant_level(),
             cities,
-            source: PriceSource::Auto,
+            source: if self.best.local_only {
+                PriceSource::Local
+            } else {
+                PriceSource::Auto
+            },
             endpoint: None,
             max_age: Duration::from_secs(600),
             max_local_age: albion_rust_market::DEFAULT_MAX_LOCAL_AGE,
             no_cache: false,
             timeout: Duration::from_secs(15),
         };
+        let item = self.best.item.trim().to_string();
+        let local_version = self.data_version.0.unwrap_or(0);
         let db_path = self.db_path.clone();
         let (tx, rx) = channel();
         self.best.receiver = Some(rx);
         self.best.loading = true;
         self.best.error = None;
         self.best.last_auto = Some(Instant::now());
+
+        // The worker opens its own read connection to the same WAL database and
+        // builds the board through `build_board_with_store`, so the local leg
+        // reads exactly what the price checker and Live table read.
         std::thread::spawn(move || {
             let now = unix_millis(std::time::SystemTime::now());
-            let result = build_board(&db_path, &query, now)
-                .map(|built| (built.board, built.warning))
-                .map_err(|error| error.to_string());
+            let result = Store::open(&db_path)
+                .map_err(|error| error.to_string())
+                .and_then(|store| {
+                    build_board_with_store(&store, &query, now).map_err(|error| error.to_string())
+                })
+                .map(|built| BestResult {
+                    board: built.board,
+                    warning: built.warning,
+                    item,
+                    local_version,
+                });
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -964,6 +1022,15 @@ impl App {
         .on_hover_text(
             "Best flip = buy the cheapest sell order, sell straight into the highest buy order",
         );
+        if ui
+            .checkbox(
+                &mut self.best.local_only,
+                "Local captures only (ignore AODP)",
+            )
+            .changed()
+        {
+            self.best.needs_refresh = true;
+        }
         ui.add_space(4.0);
         if ui
             .checkbox(&mut self.best.live, "Live (auto-refresh from capture)")
@@ -1021,6 +1088,12 @@ impl App {
                 ui.spinner();
                 ui.label("fetching from AODP + local store...");
             });
+        }
+        if self.best.live && self.best.local_version != self.data_version.0 {
+            ui.label(
+                egui::RichText::new("local capture changed since this board was built")
+                    .color(egui::Color32::from_rgb(0xE0, 0xC0, 0x40)),
+            );
         }
         if self.best.board.is_none() {
             if !self.best.loading {

@@ -3,7 +3,7 @@
 use albion_rust_aodp::PriceRow;
 use albion_rust_store::{AodpPriceRecord, Store, StoreError};
 
-use crate::board::{CityQuote, Quote};
+use crate::board::{Board, CityQuote, Quote};
 use crate::locations::city_or_raw;
 
 /// Local wire prices are `silver * 10 000`.
@@ -145,10 +145,54 @@ pub fn local_quotes(
         .collect())
 }
 
+/// True when a local capture exists for `city` that is newer than the quote
+/// currently shown for that side.
+#[must_use]
+fn local_is_newer(local: &CityQuote, quote: &Quote) -> bool {
+    let ask_newer = matches!(
+        (local.quote.cheapest_ask_at, quote.cheapest_ask_at),
+        (Some(local_at), Some(shown_at)) if local_at > shown_at
+    );
+    let bid_newer = matches!(
+        (local.quote.best_bid_at, quote.best_bid_at),
+        (Some(local_at), Some(shown_at)) if local_at > shown_at
+    );
+    ask_newer || bid_newer
+}
+
+/// Cities whose merged board quote is not the newest local capture we hold.
+///
+/// The board merges AODP and local by timestamp, so an AODP row stamped later
+/// (e.g. a neighbouring city's capture) can keep an older AODP side on screen
+/// even though our capture just saw a different price. Callers re-fetch AODP
+/// (or rebuild) and compare: if the result still differs, the board is stale-
+/// free and the loop stops.
+#[must_use]
+pub fn stale_cities(board: &Board, local: &[CityQuote]) -> Vec<String> {
+    let mut stale = Vec::new();
+    for city_quote in local {
+        let Some(shown) = board
+            .quotes
+            .iter()
+            .find(|entry| entry.city == city_quote.city)
+        else {
+            continue;
+        };
+        if local_is_newer(city_quote, &shown.quote) && !stale.contains(&city_quote.city) {
+            stale.push(city_quote.city.clone());
+        }
+    }
+    stale.sort();
+    stale
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use albion_rust_albion::{AuctionSource, Observation};
+    use albion_rust_core::ServerId;
+
+    use crate::board::BoardSource;
 
     fn price_row(city: &str, quality: i64, ask: i64, bid: i64) -> PriceRow {
         PriceRow {
@@ -369,5 +413,66 @@ mod tests {
         assert_eq!(quotes[0].city, "4008");
         assert_eq!(quotes[0].location_id, "4008");
         assert_eq!(quotes[0].quote.cheapest_ask, Some(299_998));
+    }
+
+    fn timed_city(city: &str, ask: Option<(i64, i64)>, bid: Option<(i64, i64)>) -> CityQuote {
+        CityQuote {
+            city: city.to_string(),
+            location_id: String::new(),
+            quote: Quote {
+                cheapest_ask: ask.map(|(price, _)| price),
+                cheapest_ask_at: ask.map(|(_, at)| at),
+                best_bid: bid.map(|(price, _)| price),
+                best_bid_at: bid.map(|(_, at)| at),
+            },
+        }
+    }
+
+    #[test]
+    fn stale_cities_reports_locations_with_newer_local_captures() {
+        let board = Board::from_quotes(
+            "T4_SOUL",
+            1,
+            0,
+            ServerId::Asia,
+            BoardSource::Merged,
+            9_000,
+            vec![
+                timed_city("Martlock", Some((385, 5_000)), Some((357, 5_000))),
+                timed_city("Bridgewatch", Some((448, 8_000)), Some((381, 8_000))),
+            ],
+        );
+
+        let local = vec![
+            timed_city("Martlock", Some((374, 8_400)), Some((372, 8_500))),
+            timed_city("Bridgewatch", Some((448, 7_000)), Some((381, 7_000))),
+        ];
+
+        assert_eq!(stale_cities(&board, &local), vec!["Martlock".to_string()]);
+    }
+
+    #[test]
+    fn stale_cities_is_empty_when_local_is_older_or_equal() {
+        let board = Board::from_quotes(
+            "T4_SOUL",
+            1,
+            0,
+            ServerId::Asia,
+            BoardSource::Merged,
+            9_000,
+            vec![timed_city(
+                "Martlock",
+                Some((374, 8_400)),
+                Some((372, 8_500)),
+            )],
+        );
+
+        let local = vec![timed_city(
+            "Martlock",
+            Some((374, 8_400)),
+            Some((372, 8_500)),
+        )];
+
+        assert!(stale_cities(&board, &local).is_empty());
     }
 }

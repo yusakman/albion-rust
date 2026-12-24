@@ -410,6 +410,15 @@ hide the price of the other location. `--max-local-age` (default `0`, keep
 everything) can still hide local observations older than N seconds; it is off
 by default so the Best price tab shows everything the price checker shows.
 
+In the `Best price` tab, **Live (auto-refresh from capture)** rebuilds the
+board whenever the store's `data_version` changes, and a board is tracked
+against the `data_version` it was built from: if a capture lands while a fetch
+is in flight, the board is rebuilt rather than left showing older rows. When a
+newer local capture beats the AODP quote currently on the board, one
+cache-bypassing AODP refresh is forced before the board is shown. Tick **Local
+captures only (ignore AODP)** to compare local captures alone, the same data
+the price checker shows.
+
 ## Live capture on Windows
 
 Live capture links `wpcap.lib` from the Npcap **SDK** (the runtime installer and

@@ -293,6 +293,7 @@ impl Store {
     ) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut inserted = 0usize;
+        let mut order_count = 0usize;
         {
             let mut order_statement = tx.prepare(
                 "INSERT OR IGNORE INTO observed_orders (
@@ -316,7 +317,7 @@ impl Store {
                     Observation::MarketOrders(snapshot) => {
                         let server_id = i64::from(snapshot.server_id.map_or(0, |s| s.numeric()));
                         for order in &snapshot.orders {
-                            inserted += order_statement.execute(params![
+                            let written = order_statement.execute(params![
                                 observed_at,
                                 server_id,
                                 order.id,
@@ -332,6 +333,8 @@ impl Store {
                                 snapshot.source.as_str(),
                                 snapshot.snapshot_hash,
                             ])?;
+                            inserted += written;
+                            order_count += written;
                         }
                     }
                     Observation::MarketHistories(history) => {
@@ -365,6 +368,13 @@ impl Store {
                     }
                 }
             }
+        }
+        if order_count > 0 {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('orders_revision', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+                [],
+            )?;
         }
         tx.commit()?;
         Ok(inserted)
@@ -487,10 +497,11 @@ impl Store {
     pub fn data_version(&self) -> i64 {
         self.conn
             .query_row(
-                "SELECT COALESCE((SELECT MAX(observed_at) FROM observed_orders), 0)
-                      + COALESCE((SELECT COUNT(*) FROM observed_orders), 0) * 31
+                "SELECT 31 * COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'orders_revision'), 0)
+                      + COALESCE((SELECT MAX(observed_at) FROM observed_orders), 0)
+                      + COALESCE((SELECT COUNT(*) FROM observed_orders), 0) * 7
                       + COALESCE((SELECT COUNT(*) FROM observed_histories), 0) * 131
-                      + COALESCE((SELECT COUNT(*) FROM observed_gold), 0) * 7",
+                      + COALESCE((SELECT COUNT(*) FROM observed_gold), 0) * 3",
                 [],
                 |row| row.get(0),
             )
@@ -1429,6 +1440,22 @@ mod tests {
         assert_eq!(store.data_version(), first);
         store
             .insert_observations(&[sample(AuctionSource::Offers, "h2")], 2000)
+            .unwrap();
+        assert_ne!(store.data_version(), first);
+    }
+
+    /// A new row whose `observed_at` reuses an earlier timestamp must still
+    /// bump `data_version`: the UI polls only that fingerprint, so a stale
+    /// timestamp would otherwise leave the visible tables behind.
+    #[test]
+    fn data_version_bumps_when_rows_reuse_an_older_timestamp() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 5_000)
+            .unwrap();
+        let first = store.data_version();
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h2")], 1_000)
             .unwrap();
         assert_ne!(store.data_version(), first);
     }
