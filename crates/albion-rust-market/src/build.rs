@@ -479,4 +479,31 @@ mod tests {
         assert_eq!(built.board.quotes[0].city, "Fort Sterling");
         assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(95));
     }
+
+    /// The default window keeps every location the price checker shows, even
+    /// when the oldest observation is well past the old 12h cutoff.
+    #[test]
+    fn default_local_window_keeps_old_observations() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(
+                &[Observation::MarketOrders(MarketOrdersObservation {
+                    source: AuctionSource::Offers,
+                    server_id: None,
+                    location_id: "4002".to_string(),
+                    context: None,
+                    snapshot_hash: "old".to_string(),
+                    orders: vec![order(1, "4002", "offer", 910_000)],
+                })],
+                100_000,
+            )
+            .unwrap();
+
+        let mut query = local_query("T4_SOUL", 0, 0);
+        query.max_local_age = crate::DEFAULT_MAX_LOCAL_AGE;
+        let built = build_board_with_store(&store, &query, 100_000 + 30 * 24 * 60 * 60 * 1000)
+            .expect("build");
+        assert_eq!(built.board.quotes.len(), 1);
+        assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(91));
+    }
 }

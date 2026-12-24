@@ -21,6 +21,8 @@ live = ["albion-rust-capture/live", "albion-rust-ui?/live"]
 ui = ["dep:albion-rust-ui", "albion-rust-ui/ui"]
 # Convenience: the self-capturing desktop app (build with `--features desktop`).
 desktop = ["ui", "live"]
+# Same as `desktop` with icon/name fetching compiled out (`image`/`reqwest`).
+desktop-lite = ["ui", "live", "albion-rust-ui?/lite"]
 
 [dependencies]
 albion-rust-albion = { path = "../albion-rust-albion" }

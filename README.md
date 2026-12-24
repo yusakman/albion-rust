@@ -231,7 +231,15 @@ The desktop view makes **no** network calls for icons or names unless you set
 these flags or flip the **Icons** / **Names** checkboxes in the toolbar. Both
 are off by default so the client stays lightweight (no worker threads, no TLS
 client, no texture memory) on older machines; when enabled, fetches share one
-HTTP client and a two-worker pool and are cached on disk.
+HTTP client and a two-worker pool and are cached on disk. The `desktop-lite`
+build compiles icon/name support out entirely (see below).
+
+The view polls the store every `--poll-seconds` (default **5**). Each poll only
+reads the cheap summary (session, row counts, queue, gold); the snapshot table,
+item searches, the selected item's price check, and the favorites list are
+re-queried only when the store changed, the filters did, or a capture landed.
+Repaints happen immediately on those events, so a slower poll costs nothing in
+responsiveness.
 
 The local database defaults to
 `%LOCALAPPDATA%\albion-rust\albion-rust.sqlite` on Windows or
@@ -259,7 +267,7 @@ or `aodp` source. Build once with the `ui` feature (pulls in eframe), then run:
 ```sh
 cargo run -p albion-rust-app --features ui -- ui
 # point at a specific database or change the poll interval:
-cargo run -p albion-rust-app --features ui -- ui --db .\test.db --poll-seconds 2
+cargo run -p albion-rust-app --features ui -- ui --db .\test.db --poll-seconds 5
 ```
 
 It shows the latest-order snapshot per item/location (with a staleness age and
@@ -287,6 +295,20 @@ Capture and decoding run on background threads and never touch the network or
 the UI thread; the view keeps polling the same store. Requires the Npcap runtime
 on Windows (SDK only needed to build). When built without `live`, the button is
 absent and the view stays read-only.
+
+### Lightweight build (`desktop-lite`)
+
+`desktop-lite` is the same self-capturing app with icon/name fetching compiled
+out: `image` and `reqwest` are not linked and the **Icons** / **Names**
+checkboxes disappear (a raw item id is shown, no icon is drawn, no media
+worker thread exists). Use it for an old laptop that is already running Albion:
+
+```sh
+cargo build -p albion-rust-app --features desktop-lite
+cargo run   -p albion-rust-app --features desktop-lite -- ui
+```
+
+`desktop` keeps the full path (icons + names available, still off by default).
 
 ### "Packets arrive but no rows" (session location unknown)
 
@@ -352,9 +374,9 @@ Brecilien | 67 | 66 | 2h
 ```
 
 `--premium` uses 4% sales tax (omit it for free-to-play's 8%); both include the
-2.5% setup fee. **Verify the tax rates against the current game build.** Default
-cities are the five royal cities plus Brecilien; the UI `Best price` tab offers
-the same with a **Copy for chat** button.
+2.5% setup fee. **Verify the tax rates against the current game build.** With no
+`--cities` filter every city and location id in the store is compared; the UI
+`Best price` tab offers the same with a **Copy for chat** button.
 
 The Best-price comparison is always scoped to one exact item identity —
 `(item, quality, enchantment)`. Quality 1..5 means Normal / Good / Outstanding
@@ -366,12 +388,12 @@ instead of typing its id. AODP responses are cached in the store
 (`--max-age` seconds, `--no-cache` to bypass) and echoed with a warning if the
 read API is unreachable (falls back to local data).
 
-Local observations older than `--max-local-age` seconds (default 12h, `0` keeps
-everything) are ignored, because capture stores the first observation time of a
-repeated snapshot: a listing that was bought or delisted would otherwise stay
-the cheapest forever and show as a stale `23h` row. Prices are re-seen whenever
-a city's market is opened, so a stale city simply drops out of the table (or
-falls back to AODP) until it is visited again.
+The Best-price board keeps one row per raw `location_id`, matching the price
+checker: a city can be captured under two ids (the market zone and the city
+zone, e.g. `3004` and `3008` both map to Martlock) and collapsing them would
+hide the price of the other location. `--max-local-age` (default `0`, keep
+everything) can still hide local observations older than N seconds; it is off
+by default so the Best price tab shows everything the price checker shows.
 
 ## Live capture on Windows
 

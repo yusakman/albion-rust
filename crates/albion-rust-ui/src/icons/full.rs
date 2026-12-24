@@ -14,7 +14,8 @@ use std::path::PathBuf;
 use albion_rust_core::config::UiConfig;
 use eframe::egui;
 
-use crate::media::{MediaSender, shared_client};
+use crate::media::MediaSender;
+use crate::media::shared_client;
 
 /// Rendered size of an item icon in the UI, in points.
 const ICON_PX: f32 = 26.0;

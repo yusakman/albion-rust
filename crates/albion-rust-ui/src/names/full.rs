@@ -13,7 +13,8 @@ use std::path::PathBuf;
 
 use albion_rust_core::config::UiConfig;
 
-use crate::media::{MediaResult, MediaSender, shared_client};
+use crate::media::MediaResult;
+use crate::media::{MediaSender, shared_client};
 
 pub struct NameCache {
     enabled: bool,

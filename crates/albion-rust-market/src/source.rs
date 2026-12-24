@@ -26,6 +26,7 @@ pub fn quotes_from_prices(rows: &[PriceRow], quality: i64, cities: &[String]) ->
         .filter(|row| cities.is_empty() || cities.iter().any(|c| c == &row.city))
         .map(|row| CityQuote {
             city: row.city.clone(),
+            location_id: String::new(),
             quote: Quote {
                 best_bid: row.best_bid(),
                 best_bid_at: row.best_bid_at(),
@@ -48,6 +49,7 @@ pub fn quotes_from_cached(records: &[AodpPriceRecord], cities: &[String]) -> Vec
         .filter(|record| cities.is_empty() || cities.iter().any(|c| c == &record.location_id))
         .map(|record| CityQuote {
             city: record.location_id.clone(),
+            location_id: String::new(),
             quote: Quote {
                 best_bid: (record.buy_price_max > 0).then_some(record.buy_price_max),
                 best_bid_at: record
@@ -68,8 +70,14 @@ pub fn quotes_from_cached(records: &[AodpPriceRecord], cities: &[String]) -> Vec
 
 /// Aggregate local observations into per-city quotes.
 /// `ask` is the cheapest `offer` (listing) and `bid` the highest `request`
-/// (buy order) per location. Location ids are mapped to city names; unknown ids
-/// keep their raw value. When `cities` is non-empty, only those names are kept.
+/// (buy order) per city. Location ids are mapped to city names; unknown ids
+/// keep their raw value. When `cities` is non-empty, only entries whose city
+/// name or raw location id is listed are kept.
+///
+/// A city can be captured under two ids (the market zone and the city zone,
+/// e.g. `3004`/`3008` both map to Martlock). Those are the same market, so the
+/// rows fold into one city quote taking the cheaper ask and the higher bid and
+/// keeping the first raw location id for reference.
 ///
 /// `min_observed_at` drops observations older than that cutoff (unix millis):
 /// capture keeps the first `observed_at` of a repeated snapshot, so a delisted
@@ -89,6 +97,7 @@ pub fn local_quotes(
     struct Sides {
         ask: Option<(i64, i64)>,
         bid: Option<(i64, i64)>,
+        location_id: String,
     }
 
     let orders = store.latest_orders_scoped(item_type_id, quality_level, enchantment_level)?;
@@ -98,11 +107,18 @@ pub fn local_quotes(
             continue;
         }
         let city = city_or_raw(&order.location_id);
-        if !cities.is_empty() && !cities.iter().any(|c| c == &city) {
+        if !cities.is_empty()
+            && !cities
+                .iter()
+                .any(|filter| filter == &city || filter == &order.location_id)
+        {
             continue;
         }
         let silver = wire_to_silver(order.unit_price_silver);
         let sides = by_city.entry(city).or_default();
+        if sides.location_id.is_empty() || order.location_id < sides.location_id {
+            sides.location_id.clone_from(&order.location_id);
+        }
         match order.auction_type.as_str() {
             "offer" if sides.ask.is_none_or(|(price, _)| silver < price) => {
                 sides.ask = Some((silver, order.observed_at));
@@ -118,6 +134,7 @@ pub fn local_quotes(
         .into_iter()
         .map(|(city, sides)| CityQuote {
             city,
+            location_id: sides.location_id,
             quote: Quote {
                 best_bid: sides.bid.map(|(price, _)| price),
                 best_bid_at: sides.bid.map(|(_, at)| at),
@@ -253,5 +270,104 @@ mod tests {
         assert_eq!(quotes[0].city, "Thetford");
         assert_eq!(quotes[0].quote.cheapest_ask, Some(91));
         assert_eq!(quotes[0].quote.best_bid, Some(80));
+    }
+
+    /// The market zone (`3004`) and the city zone (`3008`) both map to Martlock
+    /// and observe the same market: their rows fold into one quote taking the
+    /// cheaper ask and the higher bid instead of listing Martlock twice.
+    #[test]
+    fn folds_two_locations_of_the_same_city_into_one_quote() {
+        let mut store = Store::open_in_memory().expect("open");
+        let observation = Observation::MarketOrders(albion_rust_albion::MarketOrdersObservation {
+            source: AuctionSource::Offers,
+            server_id: None,
+            location_id: "3004".to_string(),
+            context: None,
+            snapshot_hash: "h".to_string(),
+            orders: vec![
+                albion_rust_albion::MarketOrder {
+                    id: 1,
+                    item_type_id: "T5_HEAD_LEATHER_FEY@3".to_string(),
+                    location_id: Some("3004".to_string()),
+                    quality_level: Some(2),
+                    enchantment_level: Some(3),
+                    unit_price_silver: 5_799_990_000,
+                    amount: 1,
+                    auction_type: "offer".to_string(),
+                    ..Default::default()
+                },
+                albion_rust_albion::MarketOrder {
+                    id: 2,
+                    item_type_id: "T5_HEAD_LEATHER_FEY@3".to_string(),
+                    location_id: Some("3008".to_string()),
+                    quality_level: Some(2),
+                    enchantment_level: Some(3),
+                    unit_price_silver: 6_000_000_000,
+                    amount: 1,
+                    auction_type: "offer".to_string(),
+                    ..Default::default()
+                },
+                albion_rust_albion::MarketOrder {
+                    id: 3,
+                    item_type_id: "T5_HEAD_LEATHER_FEY@3".to_string(),
+                    location_id: Some("3008".to_string()),
+                    quality_level: Some(2),
+                    enchantment_level: Some(3),
+                    unit_price_silver: 900_000_000,
+                    amount: 1,
+                    auction_type: "request".to_string(),
+                    ..Default::default()
+                },
+                albion_rust_albion::MarketOrder {
+                    id: 4,
+                    item_type_id: "T5_HEAD_LEATHER_FEY@3".to_string(),
+                    location_id: Some("3004".to_string()),
+                    quality_level: Some(2),
+                    enchantment_level: Some(3),
+                    unit_price_silver: 800_000_000,
+                    amount: 1,
+                    auction_type: "request".to_string(),
+                    ..Default::default()
+                },
+            ],
+        });
+        store.insert_observations(&[observation], 1_000).unwrap();
+        let quotes = local_quotes(&store, "T5_HEAD_LEATHER_FEY", 2, 3, &[], None).unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].city, "Martlock");
+        assert_eq!(quotes[0].location_id, "3004");
+        assert_eq!(quotes[0].quote.cheapest_ask, Some(579_999));
+        assert_eq!(quotes[0].quote.best_bid, Some(90_000));
+    }
+
+    /// An unknown location id keeps its raw id as the city label and is kept
+    /// when no city filter is set, instead of vanishing from the board.
+    #[test]
+    fn unknown_location_id_is_kept_without_a_filter() {
+        let mut store = Store::open_in_memory().expect("open");
+        let observation = Observation::MarketOrders(albion_rust_albion::MarketOrdersObservation {
+            source: AuctionSource::Offers,
+            server_id: None,
+            location_id: "4008".to_string(),
+            context: None,
+            snapshot_hash: "h".to_string(),
+            orders: vec![albion_rust_albion::MarketOrder {
+                id: 1,
+                item_type_id: "T5_CAPEITEM_SMUGGLER@3".to_string(),
+                location_id: Some("4008".to_string()),
+                quality_level: Some(4),
+                enchantment_level: Some(3),
+                unit_price_silver: 2_999_980_000,
+                amount: 1,
+                auction_type: "offer".to_string(),
+                ..Default::default()
+            }],
+        });
+        store.insert_observations(&[observation], 1_000).unwrap();
+        let quotes = local_quotes(&store, "T5_CAPEITEM_SMUGGLER", 4, 3, &[], None).unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].city, "4008");
+        assert_eq!(quotes[0].location_id, "4008");
+        assert_eq!(quotes[0].quote.cheapest_ask, Some(299_998));
     }
 }

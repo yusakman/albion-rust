@@ -72,6 +72,7 @@ Also check the opt-in features you touched (do not add Npcap/SDK setup to CI):
 
 ```sh
 cargo clippy -p albion-rust-app --features ui --all-targets -- -D warnings
+cargo clippy -p albion-rust-app --features desktop-lite --all-targets -- -D warnings
 cargo clippy -p albion-rust-app --features desktop --all-targets -- -D warnings
 ```
 

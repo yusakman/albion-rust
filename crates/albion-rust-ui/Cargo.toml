@@ -20,10 +20,15 @@ ui = [
     "dep:albion-rust-market",
     "dep:albion-rust-store",
     "dep:albion-rust-upload",
-    "dep:image",
-    "dep:reqwest",
     "dep:serde_json",
+    "media",
 ]
+# Item icons + resolved names: pulls in `image` (PNG decode) and `reqwest`
+# (online lookups). On for plain `ui`/`desktop`; `lite` (via `desktop-lite`)
+# compiles them out.
+media = ["dep:image", "dep:reqwest"]
+# Lightweight shell: no icon/name fetching, so `image`/`reqwest` stay unused.
+lite = []
 # Embedded live capture inside the desktop process (capture -> decode -> store).
 # Requires `ui` (the shell) and the capture crate's `live` backend.
 live = [

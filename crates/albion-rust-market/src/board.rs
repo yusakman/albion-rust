@@ -57,6 +57,71 @@ impl Quote {
             cheapest_ask_at,
         }
     }
+
+    /// Fold two quotes for the same market, keeping the better side of each:
+    /// the cheaper ask and the higher bid. Used for the two location ids a
+    /// city can be captured under, which observe the same order book.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        let (cheapest_ask, cheapest_ask_at) = better_min(
+            self.cheapest_ask,
+            self.cheapest_ask_at,
+            other.cheapest_ask,
+            other.cheapest_ask_at,
+        );
+        let (best_bid, best_bid_at) = better_max(
+            self.best_bid,
+            self.best_bid_at,
+            other.best_bid,
+            other.best_bid_at,
+        );
+        Self {
+            best_bid,
+            best_bid_at,
+            cheapest_ask,
+            cheapest_ask_at,
+        }
+    }
+}
+
+fn better_min(
+    value_a: Option<i64>,
+    at_a: Option<i64>,
+    value_b: Option<i64>,
+    at_b: Option<i64>,
+) -> (Option<i64>, Option<i64>) {
+    match (value_a, value_b) {
+        (Some(price_a), Some(price_b)) => {
+            if price_b < price_a {
+                (Some(price_b), at_b)
+            } else {
+                (Some(price_a), at_a)
+            }
+        }
+        (Some(_), None) => (value_a, at_a),
+        (None, Some(_)) => (value_b, at_b),
+        (None, None) => (None, None),
+    }
+}
+
+fn better_max(
+    value_a: Option<i64>,
+    at_a: Option<i64>,
+    value_b: Option<i64>,
+    at_b: Option<i64>,
+) -> (Option<i64>, Option<i64>) {
+    match (value_a, value_b) {
+        (Some(price_a), Some(price_b)) => {
+            if price_b > price_a {
+                (Some(price_b), at_b)
+            } else {
+                (Some(price_a), at_a)
+            }
+        }
+        (Some(_), None) => (value_a, at_a),
+        (None, Some(_)) => (value_b, at_b),
+        (None, None) => (None, None),
+    }
 }
 
 fn newer(
@@ -80,9 +145,16 @@ fn newer(
 }
 
 /// Prices for one city, tagged with the city name.
+///
+/// `location_id` is the raw local location id this city's best sides came from
+/// (`3004`, `0007`, ...), or empty when only AODP supplied them. A city can be
+/// captured under two ids (the market zone and the city zone, e.g. `3004` and
+/// `3008` both map to Martlock); those are the same market, so they fold into
+/// one city row that keeps the best side of each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CityQuote {
     pub city: String,
+    pub location_id: String,
     pub quote: Quote,
 }
 
@@ -91,6 +163,7 @@ impl CityQuote {
     pub fn new(city: impl Into<String>) -> Self {
         Self {
             city: city.into(),
+            location_id: String::new(),
             quote: Quote::default(),
         }
     }
@@ -111,6 +184,11 @@ pub struct Board {
 
 impl Board {
     /// Merge local and AODP quotes into one board (newer value per side wins).
+    ///
+    /// Rows are keyed by city name. The two location ids one city can be
+    /// captured under are the same market, so their local quotes fold via
+    /// [`Quote::union`] (cheaper ask, higher bid); the AODP city quote then
+    /// merges on top keeping whichever side is newer.
     #[must_use]
     pub fn merge(
         item_type_id: impl Into<String>,
@@ -121,23 +199,32 @@ impl Board {
         aodp: Vec<CityQuote>,
         local: Vec<CityQuote>,
     ) -> Self {
-        let mut by_city: std::collections::BTreeMap<String, Quote> =
+        let mut by_city: std::collections::BTreeMap<String, CityQuote> =
             std::collections::BTreeMap::new();
-        for CityQuote { city, quote } in aodp.into_iter().chain(local) {
-            match by_city.get_mut(&city) {
+        for quote in local {
+            match by_city.get_mut(&quote.city) {
                 Some(existing) => {
-                    let merged = existing.clone().merge(quote);
-                    *existing = merged;
+                    existing.quote = existing.quote.clone().union(quote.quote);
+                    if existing.location_id.is_empty() {
+                        existing.location_id = quote.location_id;
+                    }
                 }
                 None => {
-                    by_city.insert(city, quote);
+                    by_city.insert(quote.city.clone(), quote);
                 }
             }
         }
-        let quotes = by_city
-            .into_iter()
-            .map(|(city, quote)| CityQuote { city, quote })
-            .collect();
+        for quote in aodp {
+            match by_city.get_mut(&quote.city) {
+                Some(existing) => {
+                    existing.quote = existing.quote.clone().merge(quote.quote);
+                }
+                None => {
+                    by_city.insert(quote.city.clone(), quote);
+                }
+            }
+        }
+        let quotes = by_city.into_values().collect();
         Self {
             item_type_id: item_type_id.into(),
             quality_level,
@@ -282,6 +369,7 @@ mod tests {
     fn board_merge_sorts_and_combines_cities() {
         let aodp = vec![CityQuote {
             city: "Thetford".to_string(),
+            location_id: String::new(),
             quote: Quote {
                 best_bid: Some(80),
                 best_bid_at: Some(1_000),
@@ -292,6 +380,7 @@ mod tests {
         let local = vec![
             CityQuote {
                 city: "Thetford".to_string(),
+                location_id: "0007".to_string(),
                 quote: Quote {
                     best_bid: Some(70),
                     best_bid_at: Some(3_000),
@@ -301,6 +390,7 @@ mod tests {
             },
             CityQuote {
                 city: "Martlock".to_string(),
+                location_id: "3004".to_string(),
                 quote: Quote {
                     best_bid: None,
                     best_bid_at: None,

@@ -1,4 +1,7 @@
-#![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(windows, any(feature = "desktop", feature = "desktop-lite")),
+    windows_subsystem = "windows"
+)]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -153,8 +156,8 @@ enum Command {
         /// Seconds before cached AODP data is refetched.
         #[arg(long, default_value_t = 600)]
         max_age: u64,
-        /// Seconds before a local observation is treated as stale (0 = keep all).
-        #[arg(long, default_value_t = 12 * 60 * 60)]
+        /// Seconds before a local observation is treated as stale (0 = keep all, the default).
+        #[arg(long, default_value_t = 0)]
         max_local_age: u64,
         /// Skip the cache read (fresh data is still written back).
         #[arg(long)]
@@ -197,8 +200,9 @@ enum Command {
         /// SQLite database path (defaults to the app data directory).
         #[arg(long)]
         db: Option<PathBuf>,
-        /// Seconds between store polls.
-        #[arg(long, default_value_t = 1)]
+        /// Seconds between store polls (cheap checks only; data queries are
+        /// change-driven, so this is just how often new rows are noticed).
+        #[arg(long, default_value_t = 5)]
         poll_seconds: u64,
     },
     #[command(hide = true)]
