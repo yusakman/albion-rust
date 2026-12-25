@@ -107,6 +107,28 @@ aggregated market rows between two clients (see README "Shared cloud").
    a 60 s backstop tick, with independent push/pull watermarks in the store's
    `meta` table.
 
+## Distribution and installer
+
+The Go client is built from source; this project ships a portable Windows zip
+from a tagged release so a non-developer partner can run it.
+
+1. **Portable zip, not an MSI/Inno installer.** The release uploads one
+   `albion-rust-<version>-windows-x64.zip` containing `albion-rust.exe`,
+   `albion-rust.ico`, and a plain `README.txt`. There is no install wizard,
+   registry write, or uninstaller; extracting and deleting the folder is the
+   whole lifecycle, and both the config (`%APPDATA%\albion-rust`) and the DB
+   (`%LOCALAPPDATA%\albion-rust`) stay where they already live.
+2. **No Npcap SDK on the user's machine.** CI downloads the Npcap SDK to link
+   `wpcap.lib` and produces the `desktop` (self-capturing) binary. The user only
+   installs the free Npcap *runtime* once for live capture. Without it the
+   window still opens; pressing **Start capture** fails to open the pcap device
+   and the capture supervisor retries with capped backoff (1 s doubling to
+   30 s) until Stop, so the app never crashes on a missing runtime.
+3. **Release workflow, manual dispatch allowed.** `.github/workflows/release.yml`
+   runs on `v*` tags and on `workflow_dispatch` (artifact only, no Release).
+   Tagged runs publish the zip plus its `.sha256` to GitHub Releases. `ci.yml`
+   is unchanged and still requires no Npcap/SDK setup.
+
 ## Fixture corpus
 
 `tests/fixtures/m2/*.pcap` are synthetic (built by

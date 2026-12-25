@@ -55,8 +55,10 @@ progress, `[ ]` not started.
   data from the local store, plus the self-capturing desktop mode.
 - `[~]` **M7 — AODP read API** — current prices and the cross-city `best`
   command/UI tab; history, charts, and analytics still pending.
-- `[ ]` **M8+ — Analytics** — price alerts, watchlists, crafting/refining
-  margins, CSV export, tray/autostart, per-OS installers.
+- `[~]` **M8+ — Analytics** — price alerts, watchlists, crafting/refining
+  margins, CSV export, tray/autostart; a portable Windows build and a Release
+  workflow now ship (see [Download and install](#download-and-install)),
+  per-OS installers remain pending.
 - Ongoing — keep the `EventCodes` / `OperationCodes` tables pinned to the
   reference client and add fixtures for each new handler.
 
@@ -162,6 +164,40 @@ The CI script runs the same gate the project uses:
 ```sh
 ./scripts/ci.sh   # fmt --check, clippy -D warnings, test, --help
 ```
+
+## Download and install
+
+Non-developers do not need Rust, the Npcap SDK, or a capture file. Each tagged
+release (`git tag vX.Y.Z && git push origin vX.Y.Z`) runs the **Release**
+workflow, builds the Windows self-capturing desktop binary with the Npcap SDK
+downloaded in CI, and attaches a portable zip to
+[GitHub Releases](https://github.com/yusakman/albion-rust/releases):
+
+1. Download `albion-rust-<version>-windows-x64.zip` and extract it anywhere
+   permanent (e.g. `Documents\Albion Rust`).
+2. Install the free [Npcap runtime](https://npcap.com) once, if you want live
+   capture (the SDK is only needed to build, not to run).
+3. Double-click `albion-rust.exe` to open the desktop window (a `desktop`
+   build with no arguments starts the `ui` subcommand). Click **Start capture**
+   once your character is in game.
+4. For the shared cloud: tick **Shared cloud**, type the shared password, then
+   **Sync now** (or let the 60 s background worker run). The password stays in
+   `%APPDATA%\albion-rust\config.toml` and is never logged or uploaded.
+
+The zip contains `albion-rust.exe`, `albion-rust.ico`, and a `README.txt` with
+the same steps. To build the same layout locally before tagging:
+
+```powershell
+. .\scripts\setup-npcap-env.ps1
+cargo build --release -p albion-rust-app --features desktop
+.\scripts\package-portable.ps1 -Exe target\release\albion-rust.exe -OutDir dist -Version 0.1.0
+```
+
+`scripts/package-portable.ps1` copies the exe and icon and writes the
+`README.txt`; `Compress-Archive dist\* -DestinationPath albion-rust-0.1.0-windows-x64.zip`
+produces the same zip GitHub Actions publishes. The workflow can also be run
+manually from the Actions tab (`workflow_dispatch`) to produce an artifact
+without a tag.
 
 ## CLI
 

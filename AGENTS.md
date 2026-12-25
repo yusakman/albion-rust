@@ -34,6 +34,25 @@ in `crates/albion-rust-app/assets/albion-rust.ico`; `build.rs` embeds it as the
 Windows exe resource and `albion-rust-ui` reuses the same bytes for the egui
 window icon.
 
+Desktop (`desktop`/`desktop-lite`) builds with **no subcommand** open the `ui`
+window (double-click behavior); every other build keeps the `config` default.
+
+## Release and distribution
+
+- `.github/workflows/ci.yml` — fmt, clippy, test, `--help`; must stay free of
+  Npcap/SDK setup.
+- `.github/workflows/release.yml` — on `v*` tags (and manual
+  `workflow_dispatch`), downloads the Npcap SDK in CI, builds the `desktop`
+  binary, packs the portable folder with `scripts/package-portable.ps1`, zips
+  it, and publishes it plus a `.sha256` to GitHub Releases. The end user only
+  needs the free Npcap runtime, not the SDK.
+- `scripts/package-portable.ps1` — stages `albion-rust.exe`, the icon, and a
+  partner-facing `README.txt`; run it locally to check the zip layout before
+  tagging.
+- The GitHub URL is `https://github.com/yusakman/albion-rust`; the release zip
+  is `albion-rust-<version>-windows-x64.zip`. Never commit built zips or the
+  Npcap SDK.
+
 Read `docs/PROTOCOL.md` before protocol work and `docs/DEVIATIONS.md` before
 changing behavior that differs from the reference client. The AODP read API must
 support all servers (`west`/`east`/`europe`) via `ServerId`.

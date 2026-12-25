@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (defaults to the tag / workspace version)"
+        required: false
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: write
+
+jobs:
+  windows-desktop:
+    name: Windows desktop build + portable zip
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-desktop
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $version = "${{ github.event.inputs.version }}"
+          if (-not $version) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $version = "${{ github.ref_name }}".TrimStart("v")
+            } else {
+              $toml = Get-Content Cargo.toml -Raw
+              if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') {
+                $version = $Matches[1]
+              } else {
+                throw "could not determine version"
+              }
+            }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "version=$version"
+
+      - name: Download Npcap SDK
+        shell: pwsh
+        run: |
+          $sdkUrl = "https://npcap.com/dist/npcap-sdk-1.15.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "npcap-sdk.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "npcap-sdk"
+          Invoke-WebRequest -Uri $sdkUrl -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $lib = Join-Path $dir "Lib\x64\wpcap.lib"
+          if (-not (Test-Path $lib)) {
+            throw "wpcap.lib not found under $dir"
+          }
+          "LIB=$(Join-Path $dir 'Lib\x64');$env:LIB" >> $env:GITHUB_ENV
+          Write-Host "Npcap SDK: $dir"
+
+      - name: Build desktop binary
+        run: cargo build --release -p albion-rust-app --features desktop --locked
+
+      - name: Package portable folder
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $stage = Join-Path $env:RUNNER_TEMP "albion-rust-$version"
+          ./scripts/package-portable.ps1 -Exe target/release/albion-rust.exe -OutDir $stage -Version $version
+          $zip = Join-Path $env:RUNNER_TEMP "albion-rust-$version-windows-x64.zip"
+          if (Test-Path $zip) { Remove-Item $zip }
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$sha  albion-rust-$version-windows-x64.zip" | Set-Content "$zip.sha256"
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          Write-Host "packaged $zip ($sha)"
+        id: package
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: albion-rust-windows-x64
+          path: |
+            ${{ steps.package.outputs.zip }}
+            ${{ steps.package.outputs.zip }}.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $tag = "v$version"
+          $zip = "${{ steps.package.outputs.zip }}"
+          $sha = "${{ steps.package.outputs.sha }}"
+          $notes = @(
+            "Portable Windows build of Albion Rust $version."
+            ""
+            "- Download ``albion-rust-$version-windows-x64.zip`` and extract it."
+            "- Install the Npcap runtime (https://npcap.com) if you want live capture."
+            "- Double-click ``albion-rust.exe``, then tick **Shared cloud** and enter the shared password."
+            ""
+            "SHA-256: ``$sha``"
+          ) -join "`n"
+          $notes | Set-Content payload.md -Encoding utf8
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag $zip "$zip.sha256" --clobber
+            gh release edit $tag --title "Albion Rust $version" --notes-file payload.md
+          } else {
+            gh release create $tag $zip "$zip.sha256" --title "Albion Rust $version" --notes-file payload.md
+          }
