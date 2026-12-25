@@ -101,6 +101,8 @@ impl Queue {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL").ok();
+        conn.pragma_update(None, "busy_timeout", 5000).ok();
+        conn.pragma_update(None, "synchronous", "NORMAL").ok();
         let queue = Self { conn };
         queue.migrate()?;
         Ok(queue)

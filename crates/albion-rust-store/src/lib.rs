@@ -11,6 +11,12 @@ use serde::Serialize;
 use thiserror::Error;
 
 const SCHEMA_VERSION: i64 = 5;
+/// How long a connection waits for another writer (capture vs sync vs UI)
+/// before returning `SQLITE_BUSY` instead of failing immediately.
+const BUSY_TIMEOUT_MS: i64 = 5000;
+/// Rows inserted per transaction when pulling from the shared cloud, so a
+/// first sync never holds SQLite's single writer lock for the whole download.
+const CLOUD_PULL_CHUNK: usize = 2000;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -111,6 +117,9 @@ impl Store {
     fn from_connection(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL").ok();
         conn.pragma_update(None, "foreign_keys", "ON").ok();
+        conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)
+            .ok();
+        conn.pragma_update(None, "synchronous", "NORMAL").ok();
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
@@ -210,14 +219,43 @@ impl Store {
                 created_at        INTEGER NOT NULL,
                 PRIMARY KEY (server_id, item_type_id, quality_level, enchantment_level)
             );
+
+            CREATE TABLE IF NOT EXISTS cloud_pulled_histories (
+                server_id     INTEGER NOT NULL,
+                albion_id     INTEGER NOT NULL,
+                location_id   TEXT    NOT NULL,
+                quality_level INTEGER NOT NULL,
+                timescale     INTEGER NOT NULL,
+                ts            INTEGER NOT NULL,
+                PRIMARY KEY (server_id, albion_id, location_id, quality_level, timescale, ts)
+            );
+
+            CREATE TABLE IF NOT EXISTS cloud_pulled_gold (
+                server_id INTEGER NOT NULL,
+                ts        INTEGER NOT NULL,
+                PRIMARY KEY (server_id, ts)
+            );
             "#,
         )?;
-        self.conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
-        )?;
+        // Only write `schema_version` when it differs: every `Store::open` (each
+        // Best fetch, each sync pass) would otherwise take a write lock just to
+        // upsert an unchanged value, contending with live capture.
+        if self.schema_version() != SCHEMA_VERSION {
+            self.conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SCHEMA_VERSION.to_string()],
+            )?;
+        }
         Ok(())
+    }
+
+    /// The effective `busy_timeout` on this connection, in milliseconds.
+    #[must_use]
+    pub fn busy_timeout_ms(&self) -> i64 {
+        self.conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0)
     }
 
     #[must_use]
@@ -441,6 +479,20 @@ impl Store {
         location_query: Option<&str>,
         limit: i64,
     ) -> Result<Vec<StoredOrder>> {
+        self.latest_orders_filtered_with_cloud(item_query, location_query, limit, true)
+    }
+
+    /// Same as [`Self::latest_orders_filtered`], but `include_cloud = false`
+    /// excludes rows pulled from the shared cloud (`source` starting with
+    /// `cloud`), so the Live table can be honest about showing local captures
+    /// only. Local rows sort first when both are included.
+    pub fn latest_orders_filtered_with_cloud(
+        &self,
+        item_query: Option<&str>,
+        location_query: Option<&str>,
+        limit: i64,
+        include_cloud: bool,
+    ) -> Result<Vec<StoredOrder>> {
         let item_pattern = item_query.map(like_pattern);
         let location_pattern = location_query.map(like_pattern);
         let mut statement = self.conn.prepare(
@@ -451,6 +503,7 @@ impl Store {
                  SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
                         enchantment_level, unit_price_silver, amount, auction_type, expires,
                         source, observed_at,
+                        CASE WHEN source LIKE 'cloud%' THEN 1 ELSE 0 END AS cloud_rank,
                         DENSE_RANK() OVER (
                             PARTITION BY server_id, item_type_id, location_id, source,
                                          auction_type, quality_level, enchantment_level
@@ -459,14 +512,15 @@ impl Store {
                  FROM observed_orders
                  WHERE (?1 IS NULL OR item_type_id LIKE ?1 ESCAPE '\\')
                    AND (?2 IS NULL OR location_id LIKE ?2 ESCAPE '\\')
+                   AND (?4 = 1 OR source NOT LIKE 'cloud%')
              )
              WHERE snapshot_rank = 1
-             ORDER BY observed_at DESC, item_type_id ASC, location_id ASC,
+             ORDER BY cloud_rank ASC, observed_at DESC, item_type_id ASC, location_id ASC,
                       unit_price_silver ASC, order_id ASC
              LIMIT ?3",
         )?;
         let rows = statement.query_map(
-            params![item_pattern, location_pattern, limit],
+            params![item_pattern, location_pattern, limit, include_cloud],
             map_order_row,
         )?;
         let mut orders = Vec::new();
@@ -494,18 +548,41 @@ impl Store {
     ///
     /// A poll can compare this against its previous value and skip the
     /// `latest_orders_*` / `price_check` / search queries when nothing changed.
-    pub fn data_version(&self) -> i64 {
-        self.conn
-            .query_row(
-                "SELECT 31 * COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'orders_revision'), 0)
-                      + COALESCE((SELECT MAX(observed_at) FROM observed_orders), 0)
-                      + COALESCE((SELECT COUNT(*) FROM observed_orders), 0) * 7
-                      + COALESCE((SELECT COUNT(*) FROM observed_histories), 0) * 131
-                      + COALESCE((SELECT COUNT(*) FROM observed_gold), 0) * 3",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0)
+    ///
+    /// `Err` means the read itself failed (typically `SQLITE_BUSY` while sync
+    /// holds the writer lock). Callers must treat that as "unchanged" and keep
+    /// their last good fingerprint — never as `0`, which would flip the version
+    /// and force a full recompute on every poll.
+    pub fn data_version(&self) -> Result<i64> {
+        let version = self.conn.query_row(
+            "SELECT 31 * COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'orders_revision'), 0)
+                  + COALESCE((SELECT MAX(observed_at) FROM observed_orders), 0)
+                  + COALESCE((SELECT COUNT(*) FROM observed_orders), 0) * 7
+                  + COALESCE((SELECT COUNT(*) FROM observed_histories), 0) * 131
+                  + COALESCE((SELECT COUNT(*) FROM observed_gold), 0) * 3",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(version)
+    }
+
+    /// The `orders_revision` meta counter: bumped inside the same transaction as
+    /// every local capture insert and every cloud pull that adds orders, and by
+    /// nothing else.
+    ///
+    /// `data_version` is a fingerprint (it can repeat when rows arrive with the
+    /// same timestamp); this counter only moves forward, so a caller that wants
+    /// to tell "my capture wrote rows" from "a sync pull wrote rows" can compare
+    /// it against its previous value and treat a failed read as unchanged
+    /// (a null result is a missing key, i.e. `0`).
+    pub fn orders_revision(&self) -> Result<i64> {
+        let revision = self.conn.query_row(
+            "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta
+                              WHERE key = 'orders_revision'), 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(revision)
     }
 
     #[must_use]
@@ -944,7 +1021,10 @@ impl Store {
     ///
     /// Rows whose `source` starts with `cloud` are excluded: those came from
     /// the shared table and pushing them back would echo the partner's own
-    /// data around forever.
+    /// data around forever. Histories and gold have no `source` column, so
+    /// [`Self::insert_cloud_rows`] records which of them were pulled in the
+    /// `cloud_pulled_histories` / `cloud_pulled_gold` marker tables and those
+    /// are skipped here too.
     pub fn cloud_push_rows(
         &self,
         server_id: i64,
@@ -989,11 +1069,17 @@ impl Store {
 
         let mut histories = Vec::new();
         let mut statement = self.conn.prepare(
-            "SELECT server_id, albion_id, location_id, quality_level, timescale,
-                    item_amount, silver_amount, ts, snapshot_hash, observed_at
-             FROM observed_histories
-             WHERE server_id IN (?1, 0) AND observed_at > ?2
-             ORDER BY observed_at ASC
+            "SELECT h.server_id, h.albion_id, h.location_id, h.quality_level, h.timescale,
+                    h.item_amount, h.silver_amount, h.ts, h.snapshot_hash, h.observed_at
+             FROM observed_histories h
+             WHERE h.server_id IN (?1, 0) AND h.observed_at > ?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM cloud_pulled_histories p
+                   WHERE p.server_id = h.server_id AND p.albion_id = h.albion_id
+                     AND p.location_id = h.location_id AND p.quality_level = h.quality_level
+                     AND p.timescale = h.timescale AND p.ts = h.ts
+               )
+             ORDER BY h.observed_at ASC
              LIMIT ?3",
         )?;
         let rows = statement.query_map(params![server_id, since, CLOUD_PUSH_LIMIT], |row| {
@@ -1017,10 +1103,14 @@ impl Store {
 
         let mut gold = Vec::new();
         let mut statement = self.conn.prepare(
-            "SELECT server_id, ts, price, observed_at
-             FROM observed_gold
-             WHERE server_id IN (?1, 0) AND observed_at > ?2
-             ORDER BY observed_at ASC
+            "SELECT g.server_id, g.ts, g.price, g.observed_at
+             FROM observed_gold g
+             WHERE g.server_id IN (?1, 0) AND g.observed_at > ?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM cloud_pulled_gold p
+                   WHERE p.server_id = g.server_id AND p.ts = g.ts
+               )
+             ORDER BY g.observed_at ASC
              LIMIT ?3",
         )?;
         let rows = statement.query_map(params![server_id, since, CLOUD_PUSH_LIMIT], |row| {
@@ -1047,81 +1137,119 @@ impl Store {
     /// distinguishable from local captures and excluded from future pushes.
     ///
     /// Returns the number of rows actually written per table.
+    ///
+    /// Rows are written in chunks of [`CLOUD_PULL_CHUNK`] per transaction so a
+    /// first sync (tens of thousands of partner rows) never holds SQLite's
+    /// single writer lock long enough for live capture to hit `SQLITE_BUSY`.
+    /// Each chunk is its own committed transaction: a later chunk failing
+    /// leaves earlier ones ingested and the (idempotent) re-pull finishes the
+    /// rest.
     pub fn insert_cloud_rows(
         &mut self,
         orders: &[CloudPushOrder],
         histories: &[CloudPushHistory],
         gold: &[CloudPushGold],
     ) -> Result<CloudPulled> {
-        let tx = self.conn.transaction()?;
         let mut pulled = CloudPulled::default();
-        {
-            let mut order_statement = tx.prepare(
-                "INSERT OR IGNORE INTO observed_orders (
-                    observed_at, server_id, order_id, item_type_id, item_group_type_id,
-                    location_id, quality_level, enchantment_level, unit_price_silver,
-                    amount, auction_type, expires, source, snapshot_hash
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            )?;
-            for order in orders {
-                pulled.orders += order_statement.execute(params![
-                    order.observed_at,
-                    order.server_id,
-                    order.order_id,
-                    order.item_type_id,
-                    order.item_group_type_id,
-                    order.location_id,
-                    order.quality_level,
-                    order.enchantment_level,
-                    order.unit_price_silver,
-                    order.amount,
-                    order.auction_type,
-                    order.expires,
-                    order.source,
-                    order.snapshot_hash,
-                ])?;
+        for chunk in orders.chunks(CLOUD_PULL_CHUNK) {
+            let tx = self.conn.transaction()?;
+            {
+                let mut statement = tx.prepare(
+                    "INSERT OR IGNORE INTO observed_orders (
+                        observed_at, server_id, order_id, item_type_id, item_group_type_id,
+                        location_id, quality_level, enchantment_level, unit_price_silver,
+                        amount, auction_type, expires, source, snapshot_hash
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                )?;
+                for order in chunk {
+                    pulled.orders += statement.execute(params![
+                        order.observed_at,
+                        order.server_id,
+                        order.order_id,
+                        order.item_type_id,
+                        order.item_group_type_id,
+                        order.location_id,
+                        order.quality_level,
+                        order.enchantment_level,
+                        order.unit_price_silver,
+                        order.amount,
+                        order.auction_type,
+                        order.expires,
+                        order.source,
+                        order.snapshot_hash,
+                    ])?;
+                }
             }
-            let mut history_statement = tx.prepare(
-                "INSERT OR IGNORE INTO observed_histories (
-                    observed_at, server_id, albion_id, location_id, quality_level,
-                    timescale, item_amount, silver_amount, ts, snapshot_hash
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )?;
-            for history in histories {
-                pulled.histories += history_statement.execute(params![
-                    history.observed_at,
-                    history.server_id,
-                    history.albion_id,
-                    history.location_id,
-                    history.quality_level,
-                    history.timescale,
-                    history.item_amount,
-                    history.silver_amount,
-                    history.timestamp,
-                    history.snapshot_hash,
-                ])?;
+            tx.commit()?;
+        }
+        for chunk in histories.chunks(CLOUD_PULL_CHUNK) {
+            let tx = self.conn.transaction()?;
+            {
+                let mut history_statement = tx.prepare(
+                    "INSERT OR IGNORE INTO observed_histories (
+                        observed_at, server_id, albion_id, location_id, quality_level,
+                        timescale, item_amount, silver_amount, ts, snapshot_hash
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                )?;
+                let mut marker_statement = tx.prepare(
+                    "INSERT OR IGNORE INTO cloud_pulled_histories (
+                        server_id, albion_id, location_id, quality_level, timescale, ts
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for history in chunk {
+                    pulled.histories += history_statement.execute(params![
+                        history.observed_at,
+                        history.server_id,
+                        history.albion_id,
+                        history.location_id,
+                        history.quality_level,
+                        history.timescale,
+                        history.item_amount,
+                        history.silver_amount,
+                        history.timestamp,
+                        history.snapshot_hash,
+                    ])?;
+                    marker_statement.execute(params![
+                        history.server_id,
+                        history.albion_id,
+                        history.location_id,
+                        history.quality_level,
+                        history.timescale,
+                        history.timestamp,
+                    ])?;
+                }
             }
-            let mut gold_statement = tx.prepare(
-                "INSERT OR IGNORE INTO observed_gold (observed_at, server_id, ts, price)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for point in gold {
-                pulled.gold += gold_statement.execute(params![
-                    point.observed_at,
-                    point.server_id,
-                    point.timestamp,
-                    point.price,
-                ])?;
+            tx.commit()?;
+        }
+        for chunk in gold.chunks(CLOUD_PULL_CHUNK) {
+            let tx = self.conn.transaction()?;
+            {
+                let mut gold_statement = tx.prepare(
+                    "INSERT OR IGNORE INTO observed_gold (observed_at, server_id, ts, price)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut marker_statement = tx.prepare(
+                    "INSERT OR IGNORE INTO cloud_pulled_gold (server_id, ts) VALUES (?1, ?2)",
+                )?;
+                for point in chunk {
+                    pulled.gold += gold_statement.execute(params![
+                        point.observed_at,
+                        point.server_id,
+                        point.timestamp,
+                        point.price,
+                    ])?;
+                    marker_statement.execute(params![point.server_id, point.timestamp])?;
+                }
             }
+            tx.commit()?;
         }
         if pulled.orders > 0 {
-            tx.execute(
+            self.conn.execute(
                 "INSERT INTO meta (key, value) VALUES ('orders_revision', '1')
                  ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
                 [],
             )?;
         }
-        tx.commit()?;
         Ok(pulled)
     }
 }
@@ -1681,17 +1809,17 @@ mod tests {
     #[test]
     fn data_version_changes_only_when_rows_change() {
         let mut store = Store::open_in_memory().expect("open");
-        let empty = store.data_version();
+        let empty = store.data_version().unwrap();
         store
             .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1000)
             .unwrap();
-        let first = store.data_version();
+        let first = store.data_version().unwrap();
         assert_ne!(first, empty);
-        assert_eq!(store.data_version(), first);
+        assert_eq!(store.data_version().unwrap(), first);
         store
             .insert_observations(&[sample(AuctionSource::Offers, "h2")], 2000)
             .unwrap();
-        assert_ne!(store.data_version(), first);
+        assert_ne!(store.data_version().unwrap(), first);
     }
 
     /// A new row whose `observed_at` reuses an earlier timestamp must still
@@ -1703,11 +1831,11 @@ mod tests {
         store
             .insert_observations(&[sample(AuctionSource::Offers, "h1")], 5_000)
             .unwrap();
-        let first = store.data_version();
+        let first = store.data_version().unwrap();
         store
             .insert_observations(&[sample(AuctionSource::Offers, "h2")], 1_000)
             .unwrap();
-        assert_ne!(store.data_version(), first);
+        assert_ne!(store.data_version().unwrap(), first);
     }
 
     #[test]
@@ -1860,11 +1988,236 @@ mod tests {
     #[test]
     fn insert_cloud_rows_bumps_data_version_for_the_ui() {
         let mut store = Store::open_in_memory().expect("open");
-        let before = store.data_version();
+        let before = store.data_version().unwrap();
         let pulls = store
             .insert_cloud_rows(&[push_order(9, 1234, "cloud:abc:offers")], &[], &[])
             .unwrap();
         assert_eq!(pulls.orders, 1);
-        assert_ne!(store.data_version(), before);
+        assert_ne!(store.data_version().unwrap(), before);
+    }
+
+    #[test]
+    fn orders_revision_only_moves_forward_for_order_writes() {
+        let mut store = Store::open_in_memory().expect("open");
+        assert_eq!(store.orders_revision().unwrap(), 0);
+
+        store
+            .set_meta("last_character", "Tester")
+            .expect("meta write");
+        assert_eq!(
+            store.orders_revision().unwrap(),
+            0,
+            "meta writes never touch the orders revision"
+        );
+
+        let pull = |store: &mut Store| {
+            store
+                .insert_cloud_rows(
+                    &[],
+                    &[CloudPushHistory {
+                        server_id: 1,
+                        albion_id: 1,
+                        location_id: "4002".to_string(),
+                        quality_level: 1,
+                        timescale: 1,
+                        item_amount: 3,
+                        silver_amount: 300,
+                        timestamp: 1_000,
+                        snapshot_hash: "history-hash".to_string(),
+                        observed_at: 2_000,
+                    }],
+                    &[],
+                )
+                .unwrap()
+        };
+        assert_eq!(pull(&mut store).histories, 1);
+        assert_eq!(
+            store.orders_revision().unwrap(),
+            0,
+            "a history-only pull leaves the orders revision alone"
+        );
+
+        let pulls = store
+            .insert_cloud_rows(&[push_order(1, 1_000, "cloud:abc:offers")], &[], &[])
+            .unwrap();
+        assert_eq!(pulls.orders, 1);
+        let after_pull = store.orders_revision().unwrap();
+        assert_eq!(after_pull, 1);
+
+        let pulls = store
+            .insert_cloud_rows(&[push_order(1, 1_000, "cloud:abc:offers")], &[], &[])
+            .unwrap();
+        assert_eq!(pulls.orders, 0, "a re-pull adds no rows");
+        assert_eq!(
+            store.orders_revision().unwrap(),
+            after_pull,
+            "a pull that adds no orders does not move the revision"
+        );
+    }
+
+    #[test]
+    fn orders_revision_bumps_when_local_observations_store() {
+        let mut store = Store::open_in_memory().expect("open");
+        assert_eq!(store.orders_revision().unwrap(), 0);
+        store
+            .insert_observations(
+                &[sample(AuctionSource::Offers, "hash-1")],
+                1_700_000_000_000,
+            )
+            .expect("insert");
+        assert_eq!(store.orders_revision().unwrap(), 1);
+    }
+
+    #[test]
+    fn orders_revision_returns_err_when_the_read_fails() {
+        let store = Store::open_in_memory().expect("open");
+        store.conn.execute_batch("DROP TABLE meta").unwrap();
+        assert!(
+            store.orders_revision().is_err(),
+            "a failed read must surface as Err, never as a bogus 0"
+        );
+    }
+
+    #[test]
+    fn connections_set_a_busy_timeout() {
+        let store = Store::open_in_memory().expect("open");
+        assert_eq!(store.busy_timeout_ms(), BUSY_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn data_version_returns_err_instead_of_zero_when_the_read_fails() {
+        let store = Store::open_in_memory().expect("open");
+        store
+            .conn
+            .execute_batch("DROP TABLE observed_histories")
+            .unwrap();
+        assert!(
+            store.data_version().is_err(),
+            "a failed read must surface as Err, never as a bogus 0"
+        );
+    }
+
+    #[test]
+    fn insert_cloud_rows_chunks_into_multiple_transactions() {
+        let mut store = Store::open_in_memory().expect("open");
+        let count = CLOUD_PULL_CHUNK * 2 + 5;
+        let rows: Vec<CloudPushOrder> = (0..count)
+            .map(|index| push_order(index as i64, 1_000 + index as i64, "cloud:abc:offers"))
+            .collect();
+        let pulled = store.insert_cloud_rows(&rows, &[], &[]).unwrap();
+        assert_eq!(pulled.orders, count);
+        let stored: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM observed_orders", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, count as i64);
+        // A chunk boundary mid-stream must not lose the earlier chunks.
+        let more: Vec<CloudPushOrder> = (count..count + CLOUD_PULL_CHUNK + 3)
+            .map(|index| push_order(index as i64, 10_000 + index as i64, "cloud:abc:offers"))
+            .collect();
+        let pulled = store.insert_cloud_rows(&more, &[], &[]).unwrap();
+        assert_eq!(pulled.orders, more.len());
+        let stored: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM observed_orders", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, (count + more.len()) as i64);
+    }
+
+    #[test]
+    fn pulled_histories_and_gold_are_not_pushed_back() {
+        let mut store = Store::open_in_memory().expect("open");
+        let history = CloudPushHistory {
+            server_id: 2,
+            albion_id: 5,
+            location_id: "3005".to_string(),
+            quality_level: 1,
+            timescale: 1,
+            item_amount: 3,
+            silver_amount: 900,
+            timestamp: 42,
+            snapshot_hash: "hh".to_string(),
+            observed_at: 700,
+        };
+        let point = CloudPushGold {
+            server_id: 2,
+            timestamp: 7,
+            price: 5_000,
+            observed_at: 800,
+        };
+        let pulled = store
+            .insert_cloud_rows(
+                &[push_order(1, 900, "cloud:abc:offers")],
+                std::slice::from_ref(&history),
+                std::slice::from_ref(&point),
+            )
+            .unwrap();
+        assert_eq!((pulled.orders, pulled.histories, pulled.gold), (1, 1, 1));
+
+        let (_, histories, gold) = store.cloud_push_rows(2, 0).unwrap();
+        assert!(
+            histories.is_empty(),
+            "pulled histories must not be pushed back"
+        );
+        assert!(gold.is_empty(), "pulled gold must not be pushed back");
+
+        // A genuinely local history/gold point still pushes.
+        let local_history = CloudPushHistory {
+            albion_id: 6,
+            ..history.clone()
+        };
+        store
+            .conn
+            .execute(
+                "INSERT INTO observed_histories (observed_at, server_id, albion_id, location_id,
+                    quality_level, timescale, item_amount, silver_amount, ts, snapshot_hash)
+                 VALUES (1000, 2, 6, '3005', 1, 1, 3, 900, 43, 'local')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO observed_gold (observed_at, server_id, ts, price)
+                 VALUES (1100, 2, 8, 5_100)",
+                [],
+            )
+            .unwrap();
+        let (_, histories, gold) = store.cloud_push_rows(2, 0).unwrap();
+        assert_eq!(histories.len(), 1);
+        assert_eq!(histories[0].albion_id, local_history.albion_id);
+        assert_eq!(gold.len(), 1);
+        assert_eq!(gold[0].timestamp, 8);
+    }
+
+    #[test]
+    fn latest_orders_filtered_can_exclude_cloud_rows() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_cloud_rows(&[push_order(1, 5_000, "cloud:abc:offers")], &[], &[])
+            .unwrap();
+        let mut local = sample(AuctionSource::Offers, "h-local");
+        let Observation::MarketOrders(snapshot) = &mut local else {
+            panic!("expected orders");
+        };
+        snapshot.orders[0].location_id = Some("4002".to_string());
+        store.insert_observations(&[local], 4_000).unwrap();
+
+        let all = store.latest_orders_filtered(None, None, 100).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(!all[0].source.starts_with("cloud"), "local rows sort first");
+        assert!(
+            all.last()
+                .is_some_and(|order| order.source.starts_with("cloud"))
+        );
+
+        let local = store
+            .latest_orders_filtered_with_cloud(None, None, 100, false)
+            .unwrap();
+        assert!(
+            local.iter().all(|order| !order.source.starts_with("cloud")),
+            "include_cloud=false excludes pulled rows"
+        );
+        assert_eq!(local.len(), 2);
     }
 }
