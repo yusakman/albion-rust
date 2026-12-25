@@ -21,6 +21,7 @@
 /docs/TEST_PLAN*.md
 /docs/NEXT_SESSION_*.md
 /docs/LIVE_CAPTURE_FIX_*.md
+/docs/FIX_PLAN_*.md
 
 # Root-level scratch binaries / notes
 /*.rs

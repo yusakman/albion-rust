@@ -253,6 +253,7 @@ fn default_command() -> Command {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    logging::install_panic_hook();
     logging::init(cli.verbose);
 
     let config = load_config(cli.config.as_deref())?;
@@ -909,14 +910,14 @@ fn run_status(config: &Config, db: Option<&Path>, json: bool) -> anyhow::Result<
         .context("read last_location")?;
     let valid_location = location
         .as_deref()
-        .is_some_and(albion_rust_albion::is_valid_location);
+        .is_some_and(albion_rust_albion::is_known_market_location);
     let size_bytes = std::fs::metadata(&path).ok().map(|meta| meta.len());
 
     let report = StatusReport {
         session: StatusSession {
             server,
             character,
-            location,
+            location: location.as_deref().map(albion_rust_market::city_or_raw),
             valid_location,
         },
         store: StatusStore {
