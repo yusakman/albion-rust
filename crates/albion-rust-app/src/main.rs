@@ -233,12 +233,34 @@ enum CloudCommand {
     Sync,
 }
 
+/// Subcommand used when none is given on the command line.
+///
+/// The desktop builds are double-clickable: with no arguments they open the
+/// window instead of dumping the config to a hidden console. Other builds keep
+/// the CLI default (`config`).
+#[cfg(all(feature = "ui", any(feature = "desktop", feature = "desktop-lite")))]
+fn default_command() -> Command {
+    Command::Ui {
+        db: None,
+        poll_seconds: 5,
+    }
+}
+
+#[cfg(not(all(feature = "ui", any(feature = "desktop", feature = "desktop-lite"))))]
+fn default_command() -> Command {
+    Command::Config
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     logging::init(cli.verbose);
 
     let config = load_config(cli.config.as_deref())?;
-    match cli.command.unwrap_or(Command::Config) {
+    let command = match cli.command {
+        None => default_command(),
+        Some(command) => command,
+    };
+    match command {
         Command::Config => {
             print!("{}", config.to_toml().context("encode config")?);
         }
