@@ -11,6 +11,7 @@ pub struct Config {
     pub upload: UploadConfig,
     pub storage: StorageConfig,
     pub ui: UiConfig,
+    pub cloud: CloudConfig,
 }
 
 impl Default for Config {
@@ -21,6 +22,7 @@ impl Default for Config {
             upload: UploadConfig::default(),
             storage: StorageConfig::default(),
             ui: UiConfig::default(),
+            cloud: CloudConfig::default(),
         }
     }
 }
@@ -85,6 +87,37 @@ pub struct UiConfig {
     pub names: bool,
 }
 
+/// Shared-cloud sync settings (Supabase project baked into the binary).
+///
+/// The URL and the publishable key are not here: they are public constants in
+/// `albion-rust-cloud::builtin`. The password is the only secret; it is typed
+/// by the user, kept in this per-user config, and never logged.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudConfig {
+    /// Master toggle: nothing leaves the machine until this is true.
+    pub enabled: bool,
+    /// Shared password (the gate). Blank = cloud disabled even if enabled.
+    pub password: String,
+}
+
+impl std::fmt::Debug for CloudConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudConfig")
+            .field("enabled", &self.enabled)
+            .field("password", &redacted(&self.password))
+            .finish()
+    }
+}
+
+fn redacted(value: &str) -> &'static str {
+    if value.is_empty() {
+        "<empty>"
+    } else {
+        "<redacted>"
+    }
+}
+
 impl Config {
     pub fn from_toml(src: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(src)
@@ -128,5 +161,26 @@ mod tests {
         assert_eq!(cfg.server, ServerId::Americas);
         assert!(!cfg.upload.enabled);
         assert_eq!(cfg.storage.retention_days, 7);
+        assert!(!cfg.cloud.enabled);
+        assert!(cfg.cloud.password.is_empty());
+    }
+
+    #[test]
+    fn cloud_section_round_trips_and_debug_redacts_password() {
+        let cfg =
+            Config::from_toml("[cloud]\nenabled = true\npassword = \"hunter2\"\n").expect("parses");
+        assert!(cfg.cloud.enabled);
+        assert_eq!(cfg.cloud.password, "hunter2");
+        let debug = format!("{:?}", cfg.cloud);
+        assert!(debug.contains("enabled: true"));
+        assert!(
+            !debug.contains("hunter2"),
+            "password must not leak: {debug}"
+        );
+        assert!(debug.contains("<redacted>"));
+
+        let rendered = cfg.to_toml().expect("serializes");
+        let parsed = Config::from_toml(&rendered).expect("parses");
+        assert_eq!(parsed.cloud.password, "hunter2");
     }
 }

@@ -21,6 +21,7 @@ store → optional upload → local view) comes before Track A (read API/analyti
 | `albion-rust-albion` | dispatch, handlers, session state |
 | `albion-rust-store` | SQLite schema + queries |
 | `albion-rust-upload` | PoW solver, ingest HTTP, queue |
+| `albion-rust-cloud` | shared-cloud sync (Supabase RPCs): password gate, push/pull worker |
 | `albion-rust-aodp` | AODP read API client (prices, arbitrage) |
 | `albion-rust-market` | cross-city price analysis + formatting |
 | `albion-rust-ui` | egui/eframe desktop view (feature `ui`) |

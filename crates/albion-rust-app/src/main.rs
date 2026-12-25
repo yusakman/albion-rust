@@ -193,6 +193,20 @@ enum Command {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Shared-cloud sync: status, gate test, or a manual push+pull.
+    Cloud {
+        #[command(subcommand)]
+        command: CloudCommand,
+        /// SQLite database path (defaults to the app data directory).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Server to sync (west/east/europe); defaults to the config.
+        #[arg(long)]
+        server: Option<String>,
+        /// Emit JSON instead of text (status/test only).
+        #[arg(long)]
+        json: bool,
+    },
     /// Open the local-first desktop view (reads the local DB only; built with
     /// `live`, the window can also start capture in-process).
     #[cfg(feature = "ui")]
@@ -207,6 +221,16 @@ enum Command {
     },
     #[command(hide = true)]
     SelfCheck,
+}
+
+#[derive(Debug, Subcommand)]
+enum CloudCommand {
+    /// Show the [cloud] config, gate state, and watermarks.
+    Status,
+    /// One authenticated round-trip against the shared project.
+    Test,
+    /// Push local rows and pull the partner's once, reporting the counts.
+    Sync,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -319,6 +343,12 @@ fn main() -> anyhow::Result<()> {
             count,
             json.as_deref(),
         )?,
+        Command::Cloud {
+            command,
+            db,
+            server,
+            json,
+        } => run_cloud(&config, &command, db.as_deref(), server.as_deref(), json)?,
         #[cfg(feature = "ui")]
         Command::Ui { db, poll_seconds } => run_ui(&config, db.as_deref(), poll_seconds)?,
         Command::SelfCheck => self_check(),
@@ -1188,6 +1218,163 @@ fn run_upload(
             .with_context(|| format!("write {}", json_path.display()))?;
     }
 
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct CloudStatusJson {
+    enabled: bool,
+    password_set: bool,
+    endpoint: String,
+    gate: &'static str,
+    push_watermark: i64,
+    pull_watermark: i64,
+    orders: i64,
+    histories: i64,
+    gold: i64,
+}
+
+fn gate_label(state: albion_rust_cloud::GateState) -> &'static str {
+    use albion_rust_cloud::GateState;
+    match state {
+        GateState::Blocked => "blocked",
+        GateState::Open => "open",
+        GateState::Rejected => "rejected",
+    }
+}
+
+fn run_cloud(
+    config: &Config,
+    command: &CloudCommand,
+    db: Option<&Path>,
+    server: Option<&str>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let db_path = match db {
+        Some(path) => path.to_path_buf(),
+        None => paths::default_db_path().context("determine database path")?,
+    };
+    let server_id = match server {
+        Some(raw) => ServerId::parse_key(raw).with_context(|| format!("unknown server {raw:?}"))?,
+        None => config.server,
+    };
+    let gate = albion_rust_cloud::Gate::from_config(&config.cloud);
+
+    match command {
+        CloudCommand::Status => {
+            let store = albion_rust_store::Store::open(&db_path)
+                .with_context(|| format!("open observations db {}", db_path.display()))?;
+            let report = CloudStatusJson {
+                enabled: config.cloud.enabled,
+                password_set: !config.cloud.password.trim().is_empty(),
+                endpoint: albion_rust_cloud::builtin::SUPABASE_URL.to_string(),
+                gate: gate_label(gate.state()),
+                push_watermark: store
+                    .get_meta("cloud_push_watermark")
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+                pull_watermark: store
+                    .get_meta("cloud_pull_watermark")
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+                orders: store.order_count(),
+                histories: store.history_count(),
+                gold: store.gold_count(),
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).context("encode cloud status")?
+                );
+                return Ok(());
+            }
+            println!(
+                "cloud: enabled={} password_set={} gate={} endpoint={}",
+                report.enabled, report.password_set, report.gate, report.endpoint
+            );
+            println!(
+                "watermarks: push={} pull={} local: orders={} histories={} gold={}",
+                report.push_watermark,
+                report.pull_watermark,
+                report.orders,
+                report.histories,
+                report.gold
+            );
+        }
+        CloudCommand::Test => {
+            if !gate.is_open() {
+                anyhow::bail!(
+                    "cloud is blocked: set [cloud] enabled = true and a password in the config"
+                );
+            }
+            let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
+            let client = albion_rust_cloud::SupabaseClient::builtin(Duration::from_secs(15))
+                .context("build cloud client")?;
+            let result = runtime.block_on(client.pull(gate.key(), server_id, i64::MAX - 1));
+            match result {
+                Ok(_) => {
+                    if json {
+                        println!("{}", serde_json::json!({ "ok": true, "gate": "open" }));
+                    } else {
+                        println!("cloud gate open (endpoint accepted the password)");
+                    }
+                }
+                Err(error) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "ok": false, "gate": "rejected", "error": error.to_string() })
+                        );
+                    }
+                    anyhow::bail!("cloud gate rejected the password: {error}");
+                }
+            }
+        }
+        CloudCommand::Sync => {
+            if !gate.is_open() {
+                anyhow::bail!(
+                    "cloud is blocked: set [cloud] enabled = true and a password in the config"
+                );
+            }
+            let mut gate = gate;
+            let outcome = albion_rust_cloud::sync_once(
+                &db_path,
+                server_id,
+                &mut gate,
+                Duration::from_secs(30),
+            )
+            .context("sync with the shared cloud")?;
+            if outcome.state == albion_rust_cloud::GateState::Rejected {
+                anyhow::bail!(
+                    "cloud gate rejected the password (wrong password or revoked device)"
+                );
+            }
+            let stats = outcome.stats;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "pushed": { "orders": stats.pushed_orders, "histories": stats.pushed_histories, "gold": stats.pushed_gold },
+                        "pulled": { "orders": stats.pulled_orders, "histories": stats.pulled_histories, "gold": stats.pulled_gold },
+                    })
+                );
+            } else {
+                println!(
+                    "cloud sync: pushed orders={} histories={} gold={} · pulled orders={} histories={} gold={}",
+                    stats.pushed_orders,
+                    stats.pushed_histories,
+                    stats.pushed_gold,
+                    stats.pulled_orders,
+                    stats.pulled_histories,
+                    stats.pulled_gold
+                );
+            }
+        }
+    }
     Ok(())
 }
 

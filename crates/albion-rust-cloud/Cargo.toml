@@ -1,0 +1,28 @@
+[package]
+name = "albion-rust-cloud"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Shared-cloud sync client (Supabase Postgres) for Albion Rust"
+
+[lints]
+workspace = true
+
+[dependencies]
+albion-rust-albion = { path = "../albion-rust-albion" }
+albion-rust-core = { path = "../albion-rust-core" }
+albion-rust-store = { path = "../albion-rust-store" }
+hex.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }

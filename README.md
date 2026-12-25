@@ -69,9 +69,11 @@ Albion Rust is a **passive observer only**:
 - No accounts, no telemetry, no cloud backend of your own.
 
 The only outbound traffic is opt-in or read-only: AODP **uploads** are disabled
-by default (see [Uploads](#uploads-are-off-by-default)), and the read-only AODP
+by default (see [Uploads](#uploads-are-off-by-default)), the read-only AODP
 price API plus public item icon/name endpoints are only used by `best` and the
-desktop view.
+desktop view, and the optional **Shared cloud** sync sends only the same
+aggregated market rows and never starts until you enable it and set the shared
+password (see [Shared cloud](#shared-cloud)).
 
 ## How it works
 
@@ -136,6 +138,7 @@ work Rust was built for:
 | `albion-rust-albion` | Code tables, dispatch, handlers, session state |
 | `albion-rust-store` | SQLite schema, migrations, queries |
 | `albion-rust-upload` | PoW solver, ingest HTTP client, persistent queue |
+| `albion-rust-cloud` | Shared-cloud sync (Supabase RPCs): password gate, push/pull worker |
 | `albion-rust-app` | The `albion-rust` binary: CLI, config, runtime wiring |
 
 ## Requirements
@@ -176,6 +179,9 @@ albion-rust servers                     # resolved endpoints for each server
 albion-rust config                      # print the effective configuration
 albion-rust path                        # print the default config path
 albion-rust upload <file.pcap>          # enqueue (and, if enabled, send) observations
+albion-rust cloud status                # show [cloud] config, gate state, watermarks
+albion-rust cloud test                  # one authenticated round-trip against the project
+albion-rust cloud sync                  # one push+pull pass, prints row counts
 albion-rust ui [--db PATH] [--poll-seconds N]   # desktop view (built with --features ui)
 ```
 
@@ -225,7 +231,27 @@ retention_days = 7
 [ui]
 icons = false               # item icons from render.albiononline.com
 names = false               # item names from gameinfo.albiononline.com
+
+[cloud]
+enabled = false             # OFF by default — see "Shared cloud"
+password = ""               # shared password (the gate); never logged
 ```
+
+### Shared cloud
+
+Two clients can share observed market rows (orders, price history, gold) through
+a shared Postgres project (Supabase). It is **off by default**: nothing leaves
+the machine until you set `[cloud] enabled = true` and the shared password. The
+project URL and its publishable key are baked into the binary; the publishable
+key grants nothing on its own because every shared table is behind RLS and the
+only callable paths are the two `cloud_*` RPCs, which accept a key only if its
+`sha256(password)` is registered in `shared_devices`. The raw password never
+leaves the machine and is never logged (the config's `Debug` redacts it).
+
+Use `albion-rust cloud status|test|sync`: `status` shows the gate state and
+watermarks, `test` does one authenticated round-trip, `sync` runs one
+push+pull pass and prints the row counts. Pulled rows are tagged
+`cloud:<device>:` so they are never pushed back.
 
 The desktop view makes **no** network calls for icons or names unless you set
 these flags or flip the **Icons** / **Names** checkboxes in the toolbar. Both

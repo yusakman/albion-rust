@@ -86,6 +86,27 @@ deliberately.
    contacts the network when enabled (an explicit `--endpoint` also opts in, for
    mock-server testing).
 
+## Shared cloud sync
+
+The Go client has no shared-cloud path; this build adds an opt-in one to share
+aggregated market rows between two clients (see README "Shared cloud").
+
+1. **Off by default.** `[cloud] enabled = false` and a blank password both
+   block sync; nothing leaves the machine until the user ticks **Shared cloud**
+   and enters the shared password (or sets `[cloud]` in `config.toml`).
+2. **Password is the gate, never sent.** The client derives
+   `device_key = sha256(password)` and the `cloud_*` RPCs compare it against
+   `shared_devices.key_hash`; the raw password stays local and is redacted
+   from `Debug` output and never logged.
+3. **Pulled rows are namespaced.** Rows fetched from the shared project are
+   stored with `source = "cloud:<device>:<original>"` and the push query
+   excludes `source LIKE 'cloud%'`, so the partner's rows round-trip once and
+   are never echoed back.
+4. **Plain-thread worker.** Sync runs on its own thread (never the
+   capture/decode thread and never the egui thread), woken by store writes and
+   a 60 s backstop tick, with independent push/pull watermarks in the store's
+   `meta` table.
+
 ## Fixture corpus
 
 `tests/fixtures/m2/*.pcap` are synthetic (built by

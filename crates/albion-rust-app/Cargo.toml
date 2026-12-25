@@ -28,6 +28,7 @@ desktop-lite = ["ui", "live", "albion-rust-ui?/lite"]
 albion-rust-albion = { path = "../albion-rust-albion" }
 albion-rust-aodp = { path = "../albion-rust-aodp" }
 albion-rust-capture = { path = "../albion-rust-capture" }
+albion-rust-cloud = { path = "../albion-rust-cloud" }
 albion-rust-core = { path = "../albion-rust-core" }
 albion-rust-market = { path = "../albion-rust-market" }
 albion-rust-photon = { path = "../albion-rust-photon" }
