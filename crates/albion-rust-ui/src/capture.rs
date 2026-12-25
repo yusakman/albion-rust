@@ -39,6 +39,7 @@ pub struct CaptureStatus {
     observations: AtomicU64,
     records: AtomicU64,
     failed: AtomicU64,
+    store_failed: AtomicU64,
     last_datagram_ms: AtomicU64,
     generation: AtomicU64,
     last_item: Mutex<Option<CapturedItem>>,
@@ -53,6 +54,7 @@ impl CaptureStatus {
             &self.observations,
             &self.records,
             &self.failed,
+            &self.store_failed,
             &self.last_datagram_ms,
             &self.generation,
         ] {
@@ -89,6 +91,13 @@ impl CaptureStatus {
     #[must_use]
     pub fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Number of failed store writes since capture started (rows were decoded
+    /// but dropped because SQLite rejected the write).
+    #[must_use]
+    pub fn store_failed(&self) -> u64 {
+        self.store_failed.load(Ordering::Relaxed)
     }
 
     /// Unix millis of the most recent datagram seen since start, or `None`.
@@ -255,14 +264,25 @@ impl CaptureController {
                     &policy,
                     || stop.is_stopped(),
                     |_| {
-                        if let Ok(devices) = list_devices() {
-                            let _ = monitor.observe(&devices);
+                        match list_devices() {
+                            Ok(devices) => {
+                                let change = monitor.observe(&devices);
+                                if let Some(hint) = change.hint() {
+                                    tracing::warn!("{hint}");
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(error = %error, "could not list capture devices");
+                            }
                         }
                         match source.run(&tx, Arc::clone(&stop), None) {
                             Ok(_) if stop.is_stopped() => Attempt::Done,
                             Ok(_) => Attempt::Restart,
                             Err(CaptureError::LiveUnavailable) => Attempt::Done,
-                            Err(_) => Attempt::Restart,
+                            Err(error) => {
+                                tracing::warn!(error = %error, "live capture ended; scheduling restart");
+                                Attempt::Restart
+                            }
                         }
                     },
                     std::thread::sleep,
@@ -329,22 +349,16 @@ fn consume(
 ) {
     let mut parser = albion_rust_photon::PhotonParser::new();
     let mut dispatcher = albion_rust_albion::Dispatcher::new();
-    let mut store = match Store::open(&db_path) {
-        Ok(store) => Some(store),
-        Err(error) => {
-            *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                "could not open database {}: {error}",
-                db_path.display()
-            ));
-            None
-        }
-    };
+    let mut store = open_capture_store(&db_path, &status, &last_error);
     seed_session(&mut dispatcher, store.as_ref());
     let mut applied_override: Option<String> =
         initial_location_override(&mut dispatcher, &location_override);
     let mut last_meta = Instant::now();
 
     loop {
+        if store.is_none() {
+            store = open_capture_store(&db_path, &status, &last_error);
+        }
         apply_location_override(
             &mut dispatcher,
             &location_override,
@@ -383,27 +397,40 @@ fn consume(
                     status
                         .observations
                         .fetch_add(produced.len() as u64, Ordering::Relaxed);
-                    if let Some(store) = store.as_mut() {
-                        let observed_at = unix_millis(SystemTime::now());
-                        if let Ok(stored) = store.insert_observations(&produced, observed_at) {
-                            if stored > 0 {
-                                status.records.fetch_add(stored as u64, Ordering::Relaxed);
-                                if let Some((item_type_id, location_id)) = market_item(&produced) {
-                                    *status
-                                        .last_item
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner()) =
-                                        Some(CapturedItem {
-                                            item_type_id,
-                                            location_id,
-                                            observed_at,
-                                        });
-                                }
-                                status.generation.fetch_add(1, Ordering::Relaxed);
-                                if let Some(waker) = waker.as_ref() {
-                                    waker();
-                                }
+                    let Some(store) = store.as_mut() else {
+                        status.store_failed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    let observed_at = unix_millis(SystemTime::now());
+                    match store.insert_observations(&produced, observed_at) {
+                        Ok(stored) if stored > 0 => {
+                            status.records.fetch_add(stored as u64, Ordering::Relaxed);
+                            if let Some((item_type_id, location_id)) = market_item(&produced) {
+                                *status
+                                    .last_item
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner()) =
+                                    Some(CapturedItem {
+                                        item_type_id,
+                                        location_id,
+                                        observed_at,
+                                    });
                             }
+                            status.generation.fetch_add(1, Ordering::Relaxed);
+                            if let Some(waker) = waker.as_ref() {
+                                waker();
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            status.store_failed.fetch_add(1, Ordering::Relaxed);
+                            *last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(format!("could not store observations: {error}"));
+                            tracing::warn!(
+                                error = %error,
+                                observations = produced.len(),
+                                "could not store live observations"
+                            );
                         }
                     }
                 }
@@ -424,6 +451,33 @@ fn consume(
     persist_session(&store, &dispatcher);
 }
 
+/// Open the store for the capture consumer, or record the failure and return
+/// `None` so the next loop iteration retries. A single failed `Store::open`
+/// (e.g. the database still locked by another process during a sync pass) must
+/// never disable storage for the rest of the session.
+fn open_capture_store(
+    db_path: &PathBuf,
+    status: &CaptureStatus,
+    last_error: &Mutex<Option<String>>,
+) -> Option<Store> {
+    match Store::open(db_path) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            status.store_failed.fetch_add(1, Ordering::Relaxed);
+            *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                "could not open database {}: {error}",
+                db_path.display()
+            ));
+            tracing::error!(
+                error = %error,
+                path = %db_path.display(),
+                "could not open the database for live capture; retrying on the next iteration"
+            );
+            None
+        }
+    }
+}
+
 /// Apply a location override that was already set when capture started, so a
 /// pinned city from the previous run is honoured from the first datagram.
 fn initial_location_override(
@@ -435,7 +489,14 @@ fn initial_location_override(
         .unwrap_or_else(|error| error.into_inner())
         .clone();
     if let Some(location) = current.as_deref() {
-        let _ = dispatcher.pin_location(location);
+        let flushed = dispatcher.pin_location(location);
+        if !flushed.is_empty() {
+            tracing::info!(
+                location,
+                reattributed = flushed.len(),
+                "location override pinned observations decoded before the first datagram"
+            );
+        }
     }
     current
 }
@@ -444,13 +505,16 @@ fn initial_location_override(
 /// `Join`/cluster change later overwrites it.
 fn seed_session(dispatcher: &mut albion_rust_albion::Dispatcher, store: Option<&Store>) {
     if let Some(store) = store {
-        let server = store
-            .get_meta("last_server")
-            .ok()
-            .flatten()
-            .and_then(|key| ServerId::parse_key(&key));
-        let character = store.get_meta("last_character").ok().flatten();
-        let location = store.get_meta("last_location").ok().flatten();
+        let meta = |key: &str| match store.get_meta(key) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(error = %error, key, "could not read session meta");
+                None
+            }
+        };
+        let server = meta("last_server").and_then(|key| ServerId::parse_key(&key));
+        let character = meta("last_character");
+        let location = meta("last_location");
         dispatcher.state_mut().seed(
             server,
             character.as_deref().unwrap_or_default(),
@@ -479,18 +543,32 @@ fn apply_location_override(
     if let Some(location) = current.as_deref() {
         let flushed = dispatcher.pin_location(location);
         if let Some(store) = store {
-            let _ = store.set_meta("last_location", &dispatcher.state().location_id);
+            if let Err(error) = store.set_meta("last_location", &dispatcher.state().location_id) {
+                tracing::warn!(error = %error, "could not persist the location override");
+            }
             if !flushed.is_empty() {
                 let observed_at = unix_millis(SystemTime::now());
-                if let Ok(stored) = store.insert_observations(&flushed, observed_at)
-                    && stored > 0
-                    && let Some(status) = status
-                {
-                    status.records.fetch_add(stored as u64, Ordering::Relaxed);
-                    status.generation.fetch_add(1, Ordering::Relaxed);
-                    status
-                        .observations
-                        .fetch_add(flushed.len() as u64, Ordering::Relaxed);
+                match store.insert_observations(&flushed, observed_at) {
+                    Ok(stored) if stored > 0 => {
+                        if let Some(status) = status {
+                            status.records.fetch_add(stored as u64, Ordering::Relaxed);
+                            status.generation.fetch_add(1, Ordering::Relaxed);
+                            status
+                                .observations
+                                .fetch_add(flushed.len() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        if let Some(status) = status {
+                            status.store_failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tracing::warn!(
+                            error = %error,
+                            observations = flushed.len(),
+                            "could not store observations re-labelled by the location override"
+                        );
+                    }
                 }
             }
         }
@@ -501,7 +579,11 @@ fn apply_location_override(
 fn persist_session(store: &Option<Store>, dispatcher: &albion_rust_albion::Dispatcher) {
     if let Some(store) = store.as_ref() {
         let state = dispatcher.state();
-        let _ = store.set_session_meta(state.server_id, &state.character_name, &state.location_id);
+        if let Err(error) =
+            store.set_session_meta(state.server_id, &state.character_name, &state.location_id)
+        {
+            tracing::warn!(error = %error, "could not persist session meta");
+        }
     }
 }
 
@@ -575,6 +657,42 @@ mod tests {
             None,
         );
         assert_eq!(dispatcher.state().location_id, "3005");
+    }
+
+    #[test]
+    fn open_capture_store_records_failure_and_retries_until_the_path_is_valid() {
+        let dir =
+            std::env::temp_dir().join(format!("albion-rust-capture-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A plain file where the parent directory should be makes `Store::open`
+        // fail the first time (create_dir_all fails).
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("parent");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let db_path = blocker.join("store.db");
+
+        let status = CaptureStatus::default();
+        let last_error = Mutex::new(None);
+        assert!(open_capture_store(&db_path, &status, &last_error).is_none());
+        assert_eq!(status.store_failed(), 1);
+        assert!(
+            last_error
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|error| error.contains("could not open database"))
+        );
+
+        // Removal lets the next attempt succeed: the consumer retries instead
+        // of giving up on the whole session.
+        std::fs::remove_file(&blocker).unwrap();
+        assert!(open_capture_store(&db_path, &status, &last_error).is_some());
+        assert_eq!(
+            status.store_failed(),
+            1,
+            "a successful retry must not bump the failure counter"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

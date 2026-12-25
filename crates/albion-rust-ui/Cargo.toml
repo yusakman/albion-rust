@@ -23,6 +23,7 @@ ui = [
     "dep:albion-rust-store",
     "dep:albion-rust-upload",
     "dep:serde_json",
+    "dep:tracing",
     "media",
 ]
 # Item icons + resolved names: pulls in `image` (PNG decode) and `reqwest`

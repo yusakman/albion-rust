@@ -6,8 +6,8 @@
 //! disk (see [`crate::icons`]); market data itself never touches the network.
 
 use std::path::PathBuf;
-#[cfg(feature = "live")]
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,8 @@ use albion_rust_core::ServerId;
 use albion_rust_core::clock::unix_millis;
 use albion_rust_core::config::{CloudConfig, Config};
 use albion_rust_market::{
-    Board, BoardQuery, PriceRow, PriceSource, TaxConfig, build_board_with_store, format_share_with,
-    price_check, quality_name,
+    Board, BoardQuery, PriceRow, PriceSource, TaxConfig, build_board_with_store, city_or_raw,
+    format_share_with, merge_aodp, price_check, quality_name,
 };
 
 use albion_rust_store::{Favorite, Store, StoredOrder};
@@ -36,8 +36,44 @@ use crate::names::NameCache;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct DataVersion(Option<i64>);
 
+/// What one store poll observed, so the UI can react to a capture write and a
+/// cloud pull differently (and refresh every tab in the same frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct StorePoll {
+    /// The `Store::data_version` fingerprint (`None` until the first good read).
+    version: DataVersion,
+    /// The monotonic `orders_revision` counter. It only moves when a local
+    /// capture write or a cloud pull inserts orders, and survives a failed read.
+    orders_revision: Option<i64>,
+    /// The new `orders_revision` minus the previous one when orders moved
+    /// (`0` when unchanged or when a read failed). `None` on the very first
+    /// poll. A pull that woke the UI signals its own bump, so the poller only
+    /// needs this to decide whether a local capture wrote rows.
+    revision_delta: i64,
+    /// True when the store changed (new fingerprint, revision, or dirty flag).
+    changed: bool,
+}
+
+impl StorePoll {
+    /// True when the poll itself tells us an orders revision landed (for
+    /// example a store write that happened before the worker woke the UI).
+    fn orders_moved(&self) -> bool {
+        self.revision_delta != 0
+    }
+
+    /// True when the store changed and nothing else already explained the
+    /// change as a cloud pull, i.e. a local capture wrote rows this poll.
+    fn local_capture(&self, pipeline_events: bool) -> bool {
+        self.changed && self.orders_moved() && !pipeline_events
+    }
+}
+
 /// Maximum rows fetched per poll.
 const SNAPSHOT_LIMIT: i64 = 1000;
+
+/// Upper bound on the repaint interval while the sync worker is attached, so a
+/// push/pull outcome shows up within a second instead of the full poll interval.
+const CLOUD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Options for launching the desktop shell.
 #[derive(Debug, Clone)]
@@ -150,9 +186,12 @@ struct BestPanel {
     warning: Option<String>,
     board: Option<Board>,
     receiver: Option<Receiver<FetchResult>>,
-    live: bool,
-    local_only: bool,
+    /// Explicit AODP toggle. Off (the default) builds the board from local
+    /// and cloud-pulled rows only; on merges the live AODP read API.
+    source: PriceSource,
     needs_refresh: bool,
+    /// Set by *Fetch* so the next AODP-enabled build bypasses the price cache.
+    force_refresh: bool,
     signature: String,
     last_auto: Option<Instant>,
     local_version: Option<i64>,
@@ -176,12 +215,31 @@ impl BestPanel {
             warning: None,
             board: None,
             receiver: None,
-            live: true,
-            local_only: false,
+            source: PriceSource::Local,
             needs_refresh: true,
+            force_refresh: false,
             signature: String::new(),
             last_auto: None,
             local_version: None,
+        }
+    }
+
+    /// Whether the AODP leg is on for this board.
+    fn uses_aodp(&self) -> bool {
+        self.source != PriceSource::Local
+    }
+
+    /// The per-panel toggle: off is `PriceSource::Local`, on is
+    /// `PriceSource::Auto` (AODP + local, newer value per side wins).
+    fn set_uses_aodp(&mut self, enabled: bool) {
+        let source = if enabled {
+            PriceSource::Auto
+        } else {
+            PriceSource::Local
+        };
+        if self.source != source {
+            self.source = source;
+            self.needs_refresh = true;
         }
     }
 
@@ -242,7 +300,8 @@ struct FavoriteView {
 }
 
 /// Price-checker state: the search filters, the selected item and its per-city
-/// best sell/buy rows. Everything is read from the local store.
+/// best sell/buy rows. Everything is read from the local store (local capture
+/// and cloud-pulled rows); the AODP cache is merged only when its toggle is on.
 #[derive(Debug)]
 struct PricePanel {
     query: String,
@@ -255,6 +314,8 @@ struct PricePanel {
     sort: PriceSort,
     descending: bool,
     favorites: Vec<FavoriteView>,
+    /// Off by default: local + cloud-pulled rows only.
+    uses_aodp: bool,
 }
 
 impl PricePanel {
@@ -270,8 +331,19 @@ impl PricePanel {
             sort: PriceSort::Sell,
             descending: false,
             favorites: Vec::new(),
+            uses_aodp: false,
         }
     }
+}
+
+/// A price-checker AODP fetch running in the background: the item identity it
+/// was requested for plus the receiver for the result.
+#[derive(Debug)]
+struct PriceAodpFetch {
+    item: String,
+    quality: Option<i64>,
+    enchant: Option<i64>,
+    receiver: Receiver<Result<(), String>>,
 }
 
 /// `(value, label)` options for the tier / enchant / quality pickers.
@@ -337,6 +409,19 @@ struct App {
     /// `data_version()` the expensive queries (snapshot, searches, price
     /// checks) were last run against.
     data_version: DataVersion,
+    /// `Store::orders_revision()` the expensive queries were last run against.
+    /// Tracked separately from `data_version` so a cloud pull (which bumps the
+    /// revision too) can be told apart from a local capture write.
+    orders_revision: Option<i64>,
+    /// Set during a frame that saw a capture generation bump or a pull waker;
+    /// read by [`Self::refresh`] to attribute a later `orders_revision` move to
+    /// the pipeline that woke us instead of an (also healthy) local capture.
+    capture_or_sync_event_this_frame: bool,
+    /// Set by the cloud pull / manual-sync waker so the UI poll picks up the
+    /// newly pulled rows immediately instead of waiting for the interval.
+    cloud_wake: Arc<AtomicBool>,
+    /// Set by the capture waker so the poll picks up captured rows immediately.
+    capture_wake: Arc<AtomicBool>,
     active_tab: Tab,
     item_query: String,
     location_filter: Option<String>,
@@ -370,6 +455,11 @@ struct App {
     config_error: Option<String>,
     cloud_password_visible: bool,
     cloud_status: crate::cloud::CloudStatus,
+    /// Set by the Price checker's *Fetch* button; consumed by a background AODP
+    /// fetch that writes the price cache.
+    price_aodp_fetch: bool,
+    /// The in-flight Price-checker AODP fetch, if any.
+    price_aodp: Option<PriceAodpFetch>,
 }
 
 impl App {
@@ -385,14 +475,40 @@ impl App {
         let cloud_config = options.config.cloud.clone();
         let mut cloud = CloudController::new(options.db_path.clone(), options.config.server);
         cloud.apply_config(&cloud_config);
+        let store = match Store::open(&options.db_path) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    path = %options.db_path.display(),
+                    "could not open the local store"
+                );
+                None
+            }
+        };
+        let queue = match Queue::open(&options.db_path) {
+            Ok(queue) => Some(queue),
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    path = %options.db_path.display(),
+                    "could not open the upload queue"
+                );
+                None
+            }
+        };
         let mut app = Self {
-            store: Store::open(&options.db_path).ok(),
-            queue: Queue::open(&options.db_path).ok(),
+            store,
+            queue,
             db_path: options.db_path,
             poll_interval: options.poll_interval,
             last_poll: Instant::now() - options.poll_interval,
             dirty: false,
             data_version: DataVersion::default(),
+            orders_revision: None,
+            capture_or_sync_event_this_frame: false,
+            cloud_wake: Arc::new(AtomicBool::new(false)),
+            capture_wake: Arc::new(AtomicBool::new(false)),
             active_tab: Tab::Price,
             item_query: String::new(),
             location_filter: None,
@@ -424,13 +540,26 @@ impl App {
             config_error: None,
             cloud_password_visible: false,
             cloud_status: crate::cloud::CloudStatus::default(),
+            price_aodp_fetch: false,
+            price_aodp: None,
         };
         app.cloud_status = app.cloud.status(&app.cloud_config);
+        {
+            let ctx = app.ctx.clone();
+            let wake = Arc::clone(&app.cloud_wake);
+            app.cloud.set_waker(Arc::new(move || {
+                wake.store(true, Ordering::SeqCst);
+                ctx.request_repaint();
+            }));
+        }
         #[cfg(feature = "live")]
         {
             let ctx = app.ctx.clone();
-            app.capture
-                .set_waker(Arc::new(move || ctx.request_repaint()));
+            let wake = Arc::clone(&app.capture_wake);
+            app.capture.set_waker(Arc::new(move || {
+                wake.store(true, Ordering::SeqCst);
+                ctx.request_repaint();
+            }));
         }
         app.refresh();
         #[cfg(feature = "live")]
@@ -458,6 +587,7 @@ impl App {
         match self.config.save_to_path(&path) {
             Ok(()) => self.config_error = None,
             Err(error) => {
+                tracing::warn!(error = %error, path = %path.display(), "could not save config");
                 self.config_error = Some(format!("could not save {}: {error}", path.display()));
             }
         }
@@ -478,29 +608,79 @@ impl App {
         self.cloud_status = self.cloud.status(&self.cloud_config);
     }
 
-    /// Poll cycle: always read the cheap summary, and only re-run the expensive
-    /// item queries when something changed (explicit `dirty`, a fresh capture
-    /// generation, or a new `store.data_version()`).
+    /// Poll cycle: always read the cheap summary, then re-run the expensive
+    /// queries when the store changed (explicit `dirty`, a fresh capture
+    /// generation, a new `store.data_version()`, or a moved `orders_revision`).
     fn refresh(&mut self) {
         self.last_poll = Instant::now();
+        let pipeline_events = self.capture_or_sync_event_this_frame;
+        let poll = self.poll_store();
+        if poll.changed {
+            self.apply_store_poll(poll, pipeline_events);
+        }
+        self.capture_or_sync_event_this_frame = false;
+    }
+
+    /// Cheap per-poll store read: session meta, counts, queue diagnostics and
+    /// the two store fingerprints. Never touches the item queries.
+    fn poll_store(&mut self) -> StorePoll {
         let Some(store) = self.store.as_ref() else {
             self.error = Some(format!(
                 "could not open database {}",
                 self.db_path.display()
             ));
-            return;
+            return StorePoll::default();
         };
-        let version = DataVersion(Some(store.data_version()));
+        // A failed fingerprint read (typically SQLITE_BUSY while the sync worker
+        // or capture holds the writer lock) must not look like a new version:
+        // keep the last good one and let the next poll catch up.
+        let version = match store.data_version() {
+            Ok(value) => DataVersion(Some(value)),
+            Err(error) => {
+                tracing::warn!(error = %error, "could not read the store data version");
+                self.data_version
+            }
+        };
+        let orders_revision = match store.orders_revision() {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not read the orders revision");
+                self.orders_revision.unwrap_or(0)
+            }
+        };
         self.refresh_cheap();
 
-        let changed = self.dirty || version != self.data_version;
-        if !changed {
-            return;
+        let revision_delta = match self.orders_revision {
+            Some(previous) if Some(orders_revision) != self.orders_revision => {
+                orders_revision - previous
+            }
+            _ => 0,
+        };
+        StorePoll {
+            version,
+            orders_revision: Some(orders_revision),
+            revision_delta,
+            changed: self.dirty
+                || version != self.data_version
+                || self.orders_revision != Some(orders_revision),
         }
+    }
+
+    /// Re-run every tab's expensive queries for one changed store, in the same
+    /// frame (no tab-dependent recompute), then wake the sync worker so a local
+    /// capture reaches the partner without waiting for the backstop tick.
+    fn apply_store_poll(&mut self, poll: StorePoll, pipeline_events: bool) {
         self.dirty = false;
-        self.data_version = version;
+        self.data_version = poll.version;
+        self.orders_revision = poll.orders_revision;
         self.refresh_expensive();
         self.cloud.notify_store_written();
+        if poll.local_capture(pipeline_events) {
+            tracing::debug!(
+                revision = poll.orders_revision.unwrap_or(0),
+                "local capture wrote new orders; refreshing every tab"
+            );
+        }
     }
 
     /// Session meta, counts, queue diagnostics and the latest gold price: cheap
@@ -509,17 +689,32 @@ impl App {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        let character = store.get_meta("last_character").ok().flatten();
-        let location_meta = store.get_meta("last_location").ok().flatten();
+        let character = match store.get_meta("last_character") {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not read last_character");
+                None
+            }
+        };
+        let location_meta = match store.get_meta("last_location") {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not read last_location");
+                None
+            }
+        };
         let valid_location = location_meta
             .as_deref()
-            .is_some_and(albion_rust_albion::is_valid_location);
+            .is_some_and(albion_rust_albion::is_known_market_location);
+        let server = match store.get_meta("last_server") {
+            Ok(value) => value.unwrap_or_else(|| "-".to_string()),
+            Err(error) => {
+                tracing::warn!(error = %error, "could not read last_server");
+                "-".to_string()
+            }
+        };
         self.session = Session {
-            server: store
-                .get_meta("last_server")
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "-".to_string()),
+            server,
             character,
             location: location_meta,
             valid_location,
@@ -530,13 +725,21 @@ impl App {
             histories: store.history_count(),
             gold: store.gold_count(),
         };
-        self.gold_latest = store
-            .gold_prices()
-            .ok()
-            .and_then(|prices| prices.first().map(|point| point.price));
+        self.gold_latest = match store.gold_prices() {
+            Ok(prices) => prices.first().map(|point| point.price),
+            Err(error) => {
+                tracing::warn!(error = %error, "could not read gold prices");
+                None
+            }
+        };
 
         if let Some(queue) = self.queue.as_ref() {
-            self.queue_diag = queue.diagnostics().ok();
+            match queue.diagnostics() {
+                Ok(diagnostics) => self.queue_diag = Some(diagnostics),
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not read upload queue diagnostics")
+                }
+            }
         }
     }
 
@@ -555,10 +758,19 @@ impl App {
                 self.orders = rows;
                 self.error = None;
             }
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => {
+                tracing::warn!(error = %error, "could not read the latest orders snapshot");
+                self.error = Some(error.to_string());
+            }
         }
 
-        self.locations = store.distinct_locations().unwrap_or_default();
+        self.locations = match store.distinct_locations() {
+            Ok(locations) => locations,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not list locations");
+                Vec::new()
+            }
+        };
 
         self.refresh_price();
         self.refresh_best_search();
@@ -572,9 +784,17 @@ impl App {
         };
         let query = self.best.query.trim();
         let name = (!query.is_empty()).then_some(query);
-        self.best.results = store
-            .search_item_ids(name, self.best.tier, self.best.enchant, 200)
-            .unwrap_or_default();
+        self.best.results =
+            match store.search_item_ids(name, self.best.tier, self.best.enchant, 200) {
+                Ok(results) => results,
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not search best-price items");
+                    Vec::new()
+                }
+            };
+        if self.best.item.trim().is_empty() {
+            self.best.item = self.best.results.first().cloned().unwrap_or_default();
+        }
     }
 
     /// Re-run the price-checker search + row aggregation from the local store.
@@ -586,32 +806,39 @@ impl App {
         };
         let query = self.price.query.trim();
         let name = (!query.is_empty()).then_some(query);
-        self.price.results = store
-            .search_item_ids(name, self.price.tier, self.price.enchant, 200)
-            .unwrap_or_default();
+        self.price.results =
+            match store.search_item_ids(name, self.price.tier, self.price.enchant, 200) {
+                Ok(results) => results,
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not search price-checker items");
+                    Vec::new()
+                }
+            };
 
         if self.price.selected.is_none() {
             self.price.selected = self.price.results.first().cloned();
         }
         self.price.rows = match self.price.selected.as_deref() {
-            Some(item) => {
-                price_check(store, item, self.price.quality, self.price.enchant).unwrap_or_default()
-            }
+            Some(item) => self.price_rows(store, item, self.price.quality, self.price.enchant),
             None => Vec::new(),
         };
 
-        self.price.favorites = store
-            .favorites()
-            .unwrap_or_default()
+        let favorites = match store.favorites() {
+            Ok(favorites) => favorites,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not read favorites");
+                Vec::new()
+            }
+        };
+        self.price.favorites = favorites
             .into_iter()
             .map(|favorite| {
-                let rows = price_check(
+                let rows = self.price_rows(
                     store,
                     &favorite.item_type_id,
                     Some(favorite.quality_level),
                     Some(favorite.enchantment_level),
-                )
-                .unwrap_or_default();
+                );
                 let best_sell = rows
                     .iter()
                     .filter_map(|row| row.sell_price.map(|price| (row.city.clone(), price)))
@@ -629,26 +856,157 @@ impl App {
             .collect();
     }
 
-    /// Auto-refresh the Best-price board when live mode is on and either the
-    /// query changed or fresh local data arrived.
-    ///
-    /// The fetch is keyed on the store's `data_version`, so a late result can
-    /// never mark the panel current while newer capture rows are already
-    /// waiting: if the version changed while the fetch was in flight, the
-    /// board is re-fetched instead of being silently left behind.
-    fn maybe_auto_best(&mut self) {
-        if !self.best.live || self.best.loading || self.best.receiver.is_some() {
+    /// Rows for one item identity from the local store, plus the cached AODP
+    /// rows when the price-checker AODP toggle is on.
+    fn price_rows(
+        &self,
+        store: &Store,
+        item: &str,
+        quality: Option<i64>,
+        enchant: Option<i64>,
+    ) -> Vec<PriceRow> {
+        let rows = price_check(store, item, quality, enchant).unwrap_or_else(|error| {
+            tracing::warn!(error = %error, item, "price check failed");
+            Vec::new()
+        });
+        if !self.price.uses_aodp {
+            return rows;
+        }
+        let cached = self.cached_aodp_prices(store, item, quality, enchant);
+        merge_aodp(rows, &cached)
+    }
+
+    /// Cached AODP price rows for one item identity, reading every quality the
+    /// query covers.
+    fn cached_aodp_prices(
+        &self,
+        store: &Store,
+        item: &str,
+        quality: Option<i64>,
+        enchant: Option<i64>,
+    ) -> Vec<albion_rust_store::AodpPriceRecord> {
+        let server = i64::from(
+            ServerId::parse_key(&self.session.server)
+                .unwrap_or(ServerId::Asia)
+                .numeric(),
+        );
+        let (base, inline) = albion_rust_market::split_enchanted_id(item);
+        let enchant_level = enchant.or(inline).unwrap_or(0);
+        let aodp_id = albion_rust_market::enchanted_id(base, enchant_level);
+        let mut cached = Vec::new();
+        for quality_level in aodp_qualities(quality) {
+            match store.aodp_prices(server, &aodp_id, quality_level) {
+                Ok(mut records) => cached.append(&mut records),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        item,
+                        quality = quality_level,
+                        "could not read cached AODP prices for the price checker"
+                    );
+                }
+            }
+        }
+        cached
+    }
+
+    /// Spin up a background AODP fetch for the Price checker's *Fetch* button:
+    /// it bypasses the cache window, writes the fresh rows to the store's AODP
+    /// cache, and the next poll rebuilds the rows with `merge_aodp`.
+    fn start_price_aodp_fetch(&mut self) {
+        let Some(item) = self.price.selected.clone() else {
+            return;
+        };
+        if self.price_aodp.is_some() {
             return;
         }
-        let signature = format!(
+        let server = ServerId::parse_key(&self.session.server).unwrap_or(ServerId::Asia);
+        let quality = self.price.quality;
+        let enchant = self.price.enchant;
+        let (base, inline) = albion_rust_market::split_enchanted_id(&item);
+        let enchant_level = enchant.or(inline);
+        let aodp_id = albion_rust_market::enchanted_id(base, enchant_level.unwrap_or(0));
+        let quality_levels: Vec<i64> = aodp_qualities(quality);
+        let db_path = self.db_path.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = channel();
+        self.price_aodp = Some(PriceAodpFetch {
+            item: item.clone(),
+            quality,
+            enchant,
+            receiver: rx,
+        });
+        std::thread::spawn(move || {
+            let result = fetch_aodp_into_cache(
+                &db_path,
+                server,
+                &aodp_id,
+                &quality_levels,
+                unix_millis(std::time::SystemTime::now()),
+            );
+            let _ = tx.send(result.map(|_| ()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Collect the background Price-checker AODP fetch (non-blocking).
+    fn poll_price_aodp(&mut self) {
+        let Some(fetch) = self.price_aodp.as_ref() else {
+            return;
+        };
+        let result = match fetch.receiver.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("AODP price fetch stopped unexpectedly".to_string())
+            }
+        };
+        let (item, quality, enchant) = (fetch.item.clone(), fetch.quality, fetch.enchant);
+        self.price_aodp = None;
+        match result {
+            Ok(_) => {
+                if self.price.selected.as_deref() == Some(item.as_str())
+                    && self.price.quality == quality
+                    && self.price.enchant == enchant
+                {
+                    self.dirty = true;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, item = %item, "AODP price fetch failed");
+                self.error = Some(error);
+            }
+        }
+    }
+
+    /// The Best-price board signature: every setting a fetch depends on, so a
+    /// change to any of them queues a rebuild.
+    fn best_signature(&self) -> String {
+        format!(
             "{}|{}|{}|{}|{}|{}",
             self.best.item.trim(),
             self.best.quality,
             self.best.enchant_level(),
             self.best.server.numeric(),
             self.best.cities.trim(),
-            self.best.local_only,
-        );
+            self.best.source == PriceSource::Local,
+        )
+    }
+
+    /// Auto-refresh the Best-price board whenever its signature or the store's
+    /// `data_version` changed.
+    ///
+    /// There is no "live" gate: selecting an item, changing a filter, or new
+    /// local/cloud rows all set `needs_refresh` and the board rebuilds on the
+    /// next frame. The 1.5 s interval is a rate limit only (with a repaint
+    /// scheduled while throttled), and the fetch is keyed on `data_version`,
+    /// so a late result can never mark the panel current while newer rows are
+    /// already waiting.
+    fn maybe_auto_best(&mut self) {
+        if self.best.loading || self.best.receiver.is_some() {
+            return;
+        }
+        let signature = self.best_signature();
         if signature != self.best.signature {
             self.best.signature = signature;
             self.best.needs_refresh = true;
@@ -669,8 +1027,63 @@ impl App {
             return;
         }
         self.best.needs_refresh = false;
-        self.best.last_auto = Some(Instant::now());
-        self.start_best_fetch(self.ctx.clone());
+        self.start_best_fetch(self.ctx.clone(), false);
+    }
+
+    /// The diagnostic bundle copied by the header's *Copy diagnostics* action:
+    /// version, db path, capture counters, cloud status, last error, and the
+    /// recent log lines. Never includes the cloud password.
+    fn diagnostics(&self) -> String {
+        let capture: Option<String> = {
+            #[cfg(feature = "live")]
+            {
+                let status = self.capture.status();
+                Some(format!(
+                    "running={} device={} datagrams={} frames={} failed={} encrypted={} observations={} store_failed={}",
+                    self.capture.is_running(),
+                    self.capture
+                        .resolved_device()
+                        .unwrap_or_else(|| self.capture.device().to_string()),
+                    status.datagrams(),
+                    status.frames(),
+                    status.failed(),
+                    status.encrypted_frames(),
+                    status.observations(),
+                    status.store_failed(),
+                ))
+            }
+            #[cfg(not(feature = "live"))]
+            {
+                None
+            }
+        };
+        let cloud = format!(
+            "{} (worker_running={}, passes={})",
+            self.cloud_status.line().0,
+            self.cloud_status.worker_running,
+            self.cloud_status.passes
+        );
+        let last_error = self
+            .error
+            .clone()
+            .or_else(|| self.cloud_status.last_error.clone())
+            .or({
+                #[cfg(feature = "live")]
+                {
+                    self.capture.last_error()
+                }
+                #[cfg(not(feature = "live"))]
+                {
+                    None
+                }
+            });
+        albion_rust_core::logging::diagnostics(
+            env!("CARGO_PKG_VERSION"),
+            &self.db_path,
+            capture.as_deref(),
+            Some(&cloud),
+            last_error.as_deref(),
+        )
     }
 }
 
@@ -684,7 +1097,20 @@ impl eframe::App for App {
         let media_busy = self.icons.is_busy() || self.names.is_busy();
         let fetch_was_pending = self.best.loading;
         self.poll_best_fetch();
+        self.poll_price_aodp();
+        if self.price_aodp_fetch {
+            self.price_aodp_fetch = false;
+            self.start_price_aodp_fetch();
+        }
         self.refresh_cloud();
+        let cloud_woke = self.cloud_wake.swap(false, Ordering::SeqCst);
+        let capture_woke = self.capture_wake.swap(false, Ordering::SeqCst);
+        if cloud_woke {
+            self.capture_or_sync_event_this_frame = true;
+        }
+        if capture_woke {
+            self.capture_or_sync_event_this_frame = true;
+        }
         #[cfg(feature = "live")]
         {
             self.capture.tick();
@@ -695,18 +1121,29 @@ impl eframe::App for App {
                 if !first {
                     self.dirty = true;
                     self.best.needs_refresh = true;
+                    self.capture_or_sync_event_this_frame = true;
                 }
                 self.live_item = self.capture.status().last_item();
             }
         }
-        self.maybe_auto_best();
+        if cloud_woke || capture_woke {
+            self.dirty = true;
+        }
         if self.dirty || self.last_poll.elapsed() >= self.poll_interval {
             self.refresh();
+        } else {
+            self.capture_or_sync_event_this_frame = false;
         }
-        if media_busy || self.best.loading {
+        self.maybe_auto_best();
+        if media_busy || self.best.loading || self.price_aodp.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         } else if self.dirty || self.best.needs_refresh || fetch_was_pending {
             ui.ctx().request_repaint();
+        } else if self.cloud_status.worker_active {
+            // While the sync worker is attached, poll faster than the idle
+            // interval so a push/pull outcome shows up without waiting 5 s.
+            ui.ctx()
+                .request_repaint_after(self.poll_interval.min(CLOUD_POLL_INTERVAL));
         } else {
             ui.ctx().request_repaint_after(self.poll_interval);
         }
@@ -738,18 +1175,33 @@ impl App {
             ui.selectable_value(&mut self.active_tab, Tab::Best, "Best price");
             ui.selectable_value(&mut self.active_tab, Tab::Live, "Live");
             ui.separator();
+            let raw_location = self.session.location.as_deref();
+            let location_label = raw_location.map_or_else(|| "-".to_string(), city_or_raw);
             ui.label(format!(
                 "server: {}   character: {}   location: {} {}",
                 self.session.server,
                 self.session.character.as_deref().unwrap_or("-"),
-                self.session.location.as_deref().unwrap_or("-"),
+                location_label,
                 if self.session.valid_location {
                     "(market)"
                 } else {
                     "(no market)"
                 }
+            ))
+            .on_hover_text(format!(
+                "raw location id: {}",
+                raw_location.unwrap_or("-")
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Copy diagnostics")
+                    .on_hover_text(
+                        "Copy version, paths, capture/cloud status, last error, and the last log lines for sharing in chat",
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(self.diagnostics());
+                }
                 if ui.button("Refresh").clicked() {
                     self.dirty = true;
                 }
@@ -838,8 +1290,22 @@ impl App {
             CloudTone::Error => egui::Color32::LIGHT_RED,
         };
         ui.colored_label(color, text);
-        if let Some(error) = self.config_error.as_deref() {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        let cloud_error = self.cloud_status.last_error.is_some();
+        if cloud_error || self.config_error.is_some() {
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("Copy diagnostics")
+                    .on_hover_text(
+                        "Copy the cloud status, last error and recent log lines for sharing in chat",
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(self.diagnostics());
+                }
+                if let Some(error) = self.config_error.as_deref() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+            });
         }
     }
 
@@ -892,6 +1358,7 @@ impl App {
                 let device = device.as_str();
                 let datagrams = status.datagrams();
                 let observations = status.observations();
+                let store_failed = status.store_failed();
                 if running {
                     let now = unix_millis(std::time::SystemTime::now());
                     let (state, color) = match status.last_datagram_ms() {
@@ -911,12 +1378,20 @@ impl App {
                     ui.colored_label(
                         color,
                         format!(
-                            "{state}  ·  {device}  ·  packets {datagrams}  ·  frames {}  ·  failed {}  ·  encrypted {}  ·  market updates {observations}",
+                            "{state}  ·  {device}  ·  packets {datagrams}  ·  frames {}  ·  failed {}  ·  encrypted {}  ·  market updates {observations}  ·  store failed {store_failed}",
                             status.frames(),
                             status.failed(),
                             status.encrypted_frames()
                         ),
                     );
+                    if store_failed > 0 {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_RED,
+                            format!(
+                                "decoding, but {store_failed} store write(s) failed — rows are being dropped"
+                            ),
+                        );
+                    }
                     if datagrams > 0 && observations == 0 {
                         if self.session.valid_location {
                             ui.colored_label(
@@ -942,7 +1417,7 @@ impl App {
                                 }
                             }
                         }
-                    } else if observations > 0 {
+                    } else if observations > 0 && store_failed == 0 {
                         ui.colored_label(
                             egui::Color32::LIGHT_GREEN,
                             "working: market data is being captured and stored",
@@ -985,24 +1460,20 @@ impl App {
                 self.best.local_version = Some(built.local_version);
                 self.best.board = Some(built.board);
                 self.best.error = None;
-                let current = format!(
-                    "{}|{}|{}|{}|{}|{}",
-                    self.best.item.trim(),
-                    self.best.quality,
-                    self.best.enchant_level(),
-                    self.best.server.numeric(),
-                    self.best.cities.trim(),
-                    self.best.local_only,
-                );
+                let current = self.best_signature();
                 if built.item != self.best.item.trim() || current != self.best.signature {
                     self.best.needs_refresh = true;
+                } else {
+                    self.best.signature = current;
                 }
             }
             Err(error) => self.best.error = Some(error),
         }
     }
 
-    fn start_best_fetch(&mut self, ctx: egui::Context) {
+    /// Start the background board build. `force` bypasses the AODP price cache
+    /// (the *Fetch* button); auto refreshes reuse it.
+    fn start_best_fetch(&mut self, ctx: egui::Context, force: bool) {
         let raw = self.best.cities.trim();
         let cities: Vec<String> = if raw.is_empty() {
             Vec::new()
@@ -1013,21 +1484,18 @@ impl App {
                 .map(str::to_string)
                 .collect()
         };
+        let source = self.best.source;
         let query = BoardQuery {
             server: self.best.server,
             item_type_id: self.best.item.trim().to_string(),
             quality_level: self.best.quality,
             enchantment_level: self.best.enchant_level(),
             cities,
-            source: if self.best.local_only {
-                PriceSource::Local
-            } else {
-                PriceSource::Auto
-            },
+            source,
             endpoint: None,
             max_age: Duration::from_secs(600),
             max_local_age: albion_rust_market::DEFAULT_MAX_LOCAL_AGE,
-            no_cache: false,
+            no_cache: force && source != PriceSource::Local,
             timeout: Duration::from_secs(15),
         };
         let item = self.best.item.trim().to_string();
@@ -1149,22 +1617,15 @@ impl App {
         .on_hover_text(
             "Best flip = buy the cheapest sell order, sell straight into the highest buy order",
         );
+        let mut aodp = self.best.uses_aodp();
         if ui
-            .checkbox(
-                &mut self.best.local_only,
-                "Local captures only (ignore AODP)",
+            .checkbox(&mut aodp, "Use AODP (live prices)")
+            .on_hover_text(
+                "Also merge the AODP read API on top of your local and cloud-captured rows",
             )
             .changed()
         {
-            self.best.needs_refresh = true;
-        }
-        ui.add_space(4.0);
-        if ui
-            .checkbox(&mut self.best.live, "Live (auto-refresh from capture)")
-            .changed()
-            && self.best.live
-        {
-            self.best.needs_refresh = true;
+            self.best.set_uses_aodp(aodp);
         }
         #[cfg(feature = "live")]
         if let Some(item) = self.live_item.clone() {
@@ -1178,7 +1639,8 @@ impl App {
         }
         ui.add_space(6.0);
 
-        let can_fetch = !self.best.loading && !self.best.item.trim().is_empty();
+        let can_fetch =
+            self.best.uses_aodp() && !self.best.loading && !self.best.item.trim().is_empty();
         let label = if self.best.loading {
             "Fetching..."
         } else {
@@ -1186,9 +1648,14 @@ impl App {
         };
         if ui
             .add_enabled(can_fetch, egui::Button::new(label))
+            .on_hover_text("Force a refresh from AODP (local rows refresh automatically)")
             .clicked()
         {
-            self.start_best_fetch(ui.ctx().clone());
+            self.best.force_refresh = true;
+            self.start_best_fetch(ui.ctx().clone(), true);
+        }
+        if !self.best.uses_aodp() {
+            ui.label(egui::RichText::new("auto").weak());
         }
         let share = self.best.share_text();
         if !share.is_empty() && ui.button("Copy for chat").clicked() {
@@ -1203,7 +1670,7 @@ impl App {
         }
         ui.label(
             egui::RichText::new(
-                "reads AODP + local store; live mode re-reads local captures as they arrive",
+                "reads local + cloud rows; enable AODP to include the live read API",
             )
             .weak(),
         );
@@ -1213,18 +1680,26 @@ impl App {
         if self.best.loading {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("fetching from AODP + local store...");
+                ui.label(if self.best.uses_aodp() {
+                    "fetching from AODP + local store..."
+                } else {
+                    "reading local + cloud rows..."
+                });
             });
         }
-        if self.best.live && self.best.local_version != self.data_version.0 {
+        if self.best.local_version != self.data_version.0 {
             ui.label(
-                egui::RichText::new("local capture changed since this board was built")
+                egui::RichText::new("local data changed since this board was built")
                     .color(egui::Color32::from_rgb(0xE0, 0xC0, 0x40)),
             );
         }
         if self.best.board.is_none() {
             if !self.best.loading {
-                ui.label("no data yet; set an item and press Fetch");
+                ui.label(if self.best.item.trim().is_empty() {
+                    "search for an item to compare its best price across cities"
+                } else {
+                    "waiting for local data..."
+                });
             }
             return;
         }
@@ -1290,8 +1765,29 @@ impl App {
                 self.dirty = true;
             }
         });
+        ui.add_space(4.0);
+        let mut aodp = self.price.uses_aodp;
+        if ui
+            .checkbox(&mut aodp, "Use AODP (live prices)")
+            .on_hover_text("Merge the cached AODP read API into the local and cloud-captured rows")
+            .changed()
+        {
+            self.price.uses_aodp = aodp;
+            self.dirty = true;
+        }
+        ui.add_space(4.0);
+        let can_fetch = self.price.uses_aodp && self.price.selected.is_some();
+        if ui
+            .add_enabled(can_fetch, egui::Button::new("Fetch"))
+            .on_hover_text("Refresh AODP prices for the selected item (bypasses the cache)")
+            .clicked()
+        {
+            self.price_aodp_fetch = true;
+        }
+        if !self.price.uses_aodp {
+            ui.label(egui::RichText::new("auto").weak());
+        }
         ui.add_space(6.0);
-
         if let Some(item) = self.price.selected.clone() {
             let key = (
                 self.server_numeric(),
@@ -1566,8 +2062,8 @@ impl App {
         ui.label("Location");
         let selected = self
             .location_filter
-            .clone()
-            .unwrap_or_else(|| "All".to_string());
+            .as_deref()
+            .map_or_else(|| "All".to_string(), city_or_raw);
         egui::ComboBox::from_id_salt("location")
             .selected_text(selected)
             .show_ui(ui, |ui| {
@@ -1581,7 +2077,8 @@ impl App {
                 for location in &self.locations {
                     let is_selected = self.location_filter.as_deref() == Some(location.as_str());
                     if ui
-                        .selectable_label(is_selected, location.as_str())
+                        .selectable_label(is_selected, city_or_raw(location))
+                        .on_hover_text(format!("raw location id: {location}"))
                         .clicked()
                     {
                         self.location_filter = Some(location.clone());
@@ -1597,10 +2094,10 @@ impl App {
             "character: {}",
             self.session.character.as_deref().unwrap_or("-")
         ));
-        ui.label(format!(
-            "location: {}",
-            self.session.location.as_deref().unwrap_or("-")
-        ));
+        let raw_location = self.session.location.as_deref();
+        let location_label = raw_location.map_or_else(|| "-".to_string(), city_or_raw);
+        ui.label(format!("location: {location_label}"))
+            .on_hover_text(format!("raw location id: {}", raw_location.unwrap_or("-")));
         ui.label(format!("valid market: {}", self.session.valid_location));
 
         ui.separator();
@@ -1640,6 +2137,7 @@ impl App {
             ui.label(format!("failed: {}", status.failed()));
             ui.label(format!("encrypted: {}", status.encrypted_frames()));
             ui.label(format!("observations: {}", status.observations()));
+            ui.label(format!("store failed: {}", status.store_failed()));
             ui.add_space(4.0);
             ui.label("Location override");
             if ui
@@ -1686,7 +2184,7 @@ impl App {
     fn snapshot_table(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!("{} latest orders", self.orders.len())).strong());
-            ui.label(egui::RichText::new("(local captures only)").weak());
+            ui.label(egui::RichText::new("(local captures, cloud rows dimmed)").weak());
         });
         ui.separator();
         let now = unix_millis(std::time::SystemTime::now());
@@ -1706,20 +2204,91 @@ impl App {
                         }
                         ui.end_row();
                         for order in &self.orders {
-                            ui.label(order.item_type_id.as_str());
-                            ui.label(order.location_id.as_str());
-                            ui.label(order.quality_level.to_string());
-                            ui.label(order.enchantment_level.to_string());
-                            ui.label(format_silver(order.unit_price_silver))
+                            let cloud = order.source.starts_with("cloud");
+                            let text = |value: String| {
+                                if cloud {
+                                    egui::RichText::new(value).weak()
+                                } else {
+                                    egui::RichText::new(value)
+                                }
+                            };
+                            ui.label(text(order.item_type_id.clone()));
+                            ui.label(text(city_or_raw(&order.location_id)))
+                                .on_hover_text(format!("raw location id: {}", order.location_id));
+                            ui.label(text(order.quality_level.to_string()));
+                            ui.label(text(order.enchantment_level.to_string()));
+                            let price = ui
+                                .label(text(format_silver(order.unit_price_silver)))
                                 .on_hover_text(format!("raw: {}", order.unit_price_silver));
-                            ui.label(order.amount.to_string());
-                            ui.label(order.auction_type.as_str());
-                            let (text, color) = age_label(order.observed_at, now);
-                            ui.colored_label(color, text);
+                            if cloud {
+                                price.on_hover_text("pulled from the shared cloud");
+                            }
+                            ui.label(text(order.amount.to_string()));
+                            ui.label(text(order.auction_type.clone()));
+                            let (age, color) = age_label(order.observed_at, now);
+                            ui.colored_label(
+                                if cloud {
+                                    color.gamma_multiply(0.6)
+                                } else {
+                                    color
+                                },
+                                age,
+                            );
                             ui.end_row();
                         }
                     });
             });
+    }
+}
+
+/// Fetch fresh AODP prices for one item (bypassing the cache window) and write
+/// them into the store's `aodp_prices` cache. Runs on a background thread so
+/// the UI never blocks on the network.
+fn fetch_aodp_into_cache(
+    db_path: &std::path::Path,
+    server: ServerId,
+    aodp_id: &str,
+    qualities: &[i64],
+    now: i64,
+) -> Result<Vec<albion_rust_store::AodpPriceRecord>, String> {
+    let query = BoardQuery {
+        server,
+        item_type_id: aodp_id.to_string(),
+        quality_level: qualities.first().copied().unwrap_or(1),
+        enchantment_level: 0,
+        cities: Vec::new(),
+        source: PriceSource::Aodp,
+        endpoint: None,
+        max_age: Duration::ZERO,
+        max_local_age: albion_rust_market::DEFAULT_MAX_LOCAL_AGE,
+        no_cache: true,
+        timeout: Duration::from_secs(15),
+    };
+    let store = Store::open(db_path).map_err(|error| error.to_string())?;
+    let mut records = Vec::new();
+    for quality_level in qualities {
+        let mut query = query.clone();
+        query.quality_level = *quality_level;
+        let built = build_board_with_store(&store, &query, now)
+            .map_err(|error| format!("AODP fetch failed: {error}"))?;
+        if let Some(warning) = built.warning {
+            return Err(warning);
+        }
+        records.extend(
+            store
+                .aodp_prices(i64::from(server.numeric()), aodp_id, *quality_level)
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    Ok(records)
+}
+
+/// Quality levels to read from the AODP cache for a price-checker query: the
+/// selected quality only, or every quality (`1..=5`) when the picker is "Any".
+fn aodp_qualities(selected: Option<i64>) -> Vec<i64> {
+    match selected {
+        Some(quality) => vec![quality],
+        None => (1..=5).collect(),
     }
 }
 
@@ -1859,6 +2428,10 @@ mod tests {
                 last_poll: Instant::now(),
                 dirty: false,
                 data_version: DataVersion::default(),
+                orders_revision: None,
+                capture_or_sync_event_this_frame: false,
+                cloud_wake: Arc::new(AtomicBool::new(false)),
+                capture_wake: Arc::new(AtomicBool::new(false)),
                 active_tab: Tab::Price,
                 item_query: String::new(),
                 location_filter: None,
@@ -1890,6 +2463,8 @@ mod tests {
                 config_error: None,
                 cloud_password_visible: false,
                 cloud_status: crate::cloud::CloudStatus::default(),
+                price_aodp_fetch: false,
+                price_aodp: None,
             }
         };
         app.refresh();
@@ -1940,6 +2515,11 @@ mod tests {
         app.refresh();
         assert_eq!(app.session.character.as_deref(), Some("Tester"));
         assert_eq!(app.data_version, version, "meta writes are cheap-only");
+        assert_eq!(
+            app.orders_revision,
+            Some(0),
+            "the orders revision is tracked separately from data_version"
+        );
 
         app.dirty = true;
         app.refresh();
@@ -1994,5 +2574,322 @@ mod tests {
         assert_eq!(app.counts.orders, 1);
         assert_eq!(app.orders.len(), 1);
         assert_eq!(app.orders[0].item_type_id, "T4_BAG");
+    }
+
+    /// Phase 4 / bug 4: regardless of which tab is active, a store change
+    /// (new `data_version`) re-runs the Live snapshot, the Price checker rows
+    /// and the Best-price search in the same poll, and queues the Best-price
+    /// board rebuild.
+    #[test]
+    fn a_store_change_refreshes_every_tab_in_the_same_poll() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        app.price.query = "T4_BAG".to_string();
+        app.dirty = true;
+        app.refresh();
+        assert!(app.price.results.is_empty(), "no rows yet");
+        assert_eq!(app.best.results.len(), 0);
+        let version = app.data_version;
+
+        let observation = albion_rust_albion::Observation::MarketOrders(
+            albion_rust_albion::MarketOrdersObservation {
+                source: albion_rust_albion::AuctionSource::Offers,
+                server_id: Some(ServerId::Asia),
+                location_id: "4002".to_string(),
+                context: None,
+                snapshot_hash: "hash-1".to_string(),
+                orders: vec![albion_rust_albion::MarketOrder {
+                    id: 1,
+                    item_type_id: "T4_BAG".to_string(),
+                    location_id: Some("4002".to_string()),
+                    quality_level: Some(1),
+                    enchantment_level: Some(0),
+                    unit_price_silver: 100_000,
+                    amount: 3,
+                    auction_type: "offer".to_string(),
+                    ..Default::default()
+                }],
+            },
+        );
+        app.store
+            .as_mut()
+            .expect("store")
+            .insert_observations(&[observation], 1_700_000_000_000)
+            .expect("insert");
+
+        // The Live tab is the active one; the other tabs must still update.
+        app.active_tab = Tab::Live;
+        app.refresh();
+        assert_ne!(
+            app.data_version, version,
+            "a new store version is picked up"
+        );
+        assert_eq!(app.orders.len(), 1, "Live snapshot refreshed");
+        assert!(
+            app.price.results.contains(&"T4_BAG".to_string()),
+            "Price checker search refreshed while another tab is active"
+        );
+        assert!(
+            app.best.results.contains(&"T4_BAG".to_string()),
+            "Best-price search refreshed while another tab is active"
+        );
+        assert!(
+            app.best.needs_refresh,
+            "the Best-price board is queued for the same-frame rebuild"
+        );
+    }
+
+    /// Phase 4: a cloud pull bumps `orders_revision` inside `insert_cloud_rows`
+    /// and wakes the UI; the next poll sees the revision (and data version)
+    /// move and rebuilds every tab.
+    #[test]
+    fn a_cloud_pull_moves_the_revision_and_refreshes_the_tabs() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        app.price.query = "T4_BAG".to_string();
+        app.dirty = true;
+        app.refresh();
+        let version = app.data_version;
+        let revision = app.orders_revision;
+
+        let pulled = albion_rust_store::CloudPushOrder {
+            server_id: i64::from(ServerId::Asia.numeric()),
+            order_id: 7,
+            item_type_id: "T4_BAG".to_string(),
+            item_group_type_id: None,
+            location_id: "4002".to_string(),
+            quality_level: 1,
+            enchantment_level: 0,
+            unit_price_silver: 99_000,
+            amount: 2,
+            auction_type: "offer".to_string(),
+            expires: None,
+            source: "cloud:partner:offers".to_string(),
+            observed_at: 1_700_000_000_000,
+            snapshot_hash: "cloud-hash".to_string(),
+        };
+        app.store
+            .as_mut()
+            .expect("store")
+            .insert_cloud_rows(&[pulled], &[], &[])
+            .expect("pull");
+
+        app.refresh();
+        assert_ne!(app.orders_revision, revision, "pull bumps the revision");
+        assert_ne!(app.data_version, version);
+        assert_eq!(app.orders.len(), 1);
+        assert!(app.price.results.contains(&"T4_BAG".to_string()));
+        assert!(app.best.results.contains(&"T4_BAG".to_string()));
+        assert!(app.best.needs_refresh);
+    }
+
+    /// Phase 4: the poll's own classification tells a local capture write from
+    /// a cloud pull (which wakes the UI before the poll runs).
+    #[test]
+    fn store_poll_tells_a_capture_write_from_a_cloud_pull() {
+        let empty = StorePoll::default();
+        assert!(!empty.changed && !empty.orders_moved());
+        assert!(!empty.local_capture(false));
+
+        let capture = StorePoll {
+            version: DataVersion(Some(2)),
+            orders_revision: Some(1),
+            revision_delta: 1,
+            changed: true,
+        };
+        assert!(capture.orders_moved());
+        assert!(
+            capture.local_capture(false),
+            "a move with no pull wake is a local capture write"
+        );
+        assert!(
+            !capture.local_capture(true),
+            "a move already explained by a pull wake is not a capture"
+        );
+
+        let pull = StorePoll {
+            version: DataVersion(Some(3)),
+            orders_revision: Some(2),
+            revision_delta: 1,
+            changed: true,
+        };
+        assert!(
+            !pull.local_capture(true),
+            "the pull waker owns its revision bump"
+        );
+        assert!(
+            pull.local_capture(false),
+            "without a pull wake the same move would read as a capture"
+        );
+
+        let fingerprint_only = StorePoll {
+            version: DataVersion(Some(4)),
+            orders_revision: Some(2),
+            revision_delta: 0,
+            changed: true,
+        };
+        assert!(!fingerprint_only.orders_moved());
+        assert!(!fingerprint_only.local_capture(false));
+    }
+
+    /// Bugs 6 and 7: AODP is off by default in both panels; the toggle is the
+    /// only way to include the live read API.
+    #[test]
+    fn aodp_toggle_defaults_off_in_both_panels() {
+        let best = BestPanel::new();
+        assert_eq!(
+            best.source,
+            PriceSource::Local,
+            "Best price must default to local, not AODP"
+        );
+        assert!(!best.uses_aodp());
+
+        let price = PricePanel::new();
+        assert!(!price.uses_aodp, "Price checker must default to local");
+
+        let mut best = BestPanel::new();
+        best.set_uses_aodp(true);
+        assert_eq!(best.source, PriceSource::Auto);
+        assert!(best.needs_refresh, "toggling AODP queues a rebuild");
+        best.set_uses_aodp(false);
+        assert_eq!(best.source, PriceSource::Local);
+    }
+
+    /// Bug 8: Best price auto-refreshes without a *Fetch* click when the
+    /// selected item, quality or AODP toggle changes, and *Fetch* is only a
+    /// force-refresh for the AODP leg.
+    #[test]
+    fn selecting_an_item_starts_a_best_fetch_without_fetch_click() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        // The initial default item fetch runs once; drain it by pointing the
+        // receiver at nothing so the next call is deterministic.
+        app.best.receiver = None;
+        app.best.loading = false;
+        app.best.needs_refresh = true;
+        app.best.item = "T4_BAG".to_string();
+        app.best.last_auto = None;
+
+        app.maybe_auto_best();
+        assert!(
+            app.best.loading,
+            "a changed selection must start a fetch without a Fetch click"
+        );
+        assert!(app.best.receiver.is_some());
+        assert!(!app.best.needs_refresh, "the refresh was consumed");
+        assert!(app.best.last_auto.is_some());
+    }
+
+    /// Bug 8: while AODP is off the board rebuilds from local + cloud rows
+    /// without a network leg, and *Fetch* stays disabled (the `can_fetch` UI
+    /// condition only enables it when `uses_aodp()` is true).
+    #[test]
+    fn best_fetch_is_disabled_unless_aodp_is_on() {
+        let best = BestPanel::new();
+        assert!(!best.uses_aodp());
+
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        let enabled = app.best.uses_aodp() && !app.best.loading;
+        assert!(!enabled, "Fetch is disabled while AODP is off");
+        app.best.set_uses_aodp(true);
+        app.best.loading = false;
+        assert!(app.best.uses_aodp() && !app.best.loading);
+    }
+
+    /// An empty Best-price selection is filled from the first search result so
+    /// a search never leaves the board showing "no data yet".
+    #[test]
+    fn best_price_auto_selects_the_first_search_result() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        let observation = albion_rust_albion::Observation::MarketOrders(
+            albion_rust_albion::MarketOrdersObservation {
+                source: albion_rust_albion::AuctionSource::Offers,
+                server_id: Some(ServerId::Asia),
+                location_id: "4002".to_string(),
+                context: None,
+                snapshot_hash: "hash-1".to_string(),
+                orders: vec![albion_rust_albion::MarketOrder {
+                    id: 1,
+                    item_type_id: "T4_BAG".to_string(),
+                    location_id: Some("4002".to_string()),
+                    quality_level: Some(1),
+                    enchantment_level: Some(0),
+                    unit_price_silver: 100_000,
+                    amount: 3,
+                    auction_type: "offer".to_string(),
+                    ..Default::default()
+                }],
+            },
+        );
+        app.store
+            .as_mut()
+            .expect("store")
+            .insert_observations(&[observation], 1_700_000_000_000)
+            .expect("insert");
+        app.best.item = String::new();
+        app.best.query = "T4_BAG".to_string();
+        app.dirty = true;
+        app.refresh();
+        assert_eq!(app.best.results.len(), 1);
+        assert_eq!(app.best.item, "T4_BAG");
+    }
+
+    /// The Price checker merges the cached AODP rows only when its toggle is
+    /// on, and uses the store cache rather than the network.
+    #[test]
+    fn price_checker_merges_cached_aodp_only_when_toggle_is_on() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        app.store
+            .as_ref()
+            .expect("store")
+            .upsert_aodp_prices(&[albion_rust_store::AodpPriceRecord {
+                server_id: i64::from(ServerId::Asia.numeric()),
+                item_type_id: "T4_SOUL".to_string(),
+                quality_level: 1,
+                location_id: "Thetford".to_string(),
+                sell_price_min: 77,
+                sell_price_min_date: Some("2026-12-25T10:00:00".to_string()),
+                buy_price_max: 70,
+                buy_price_max_date: Some("2026-12-25T10:00:00".to_string()),
+                fetched_at: 1_000,
+            }])
+            .expect("cache aodp");
+
+        app.price.selected = Some("T4_SOUL".to_string());
+        app.refresh();
+        assert!(
+            app.price.rows.is_empty(),
+            "local rows only while AODP is off"
+        );
+
+        app.price.uses_aodp = true;
+        app.dirty = true;
+        app.refresh();
+        let thetford = app
+            .price
+            .rows
+            .iter()
+            .find(|row| row.city == "Thetford")
+            .expect("AODP Thetford row is merged when the toggle is on");
+        assert_eq!(thetford.sell_price, Some(77));
+        assert_eq!(thetford.buy_price, Some(70));
+        assert_eq!(thetford.sell_amount, 0);
+    }
+
+    /// `aodp_qualities` reads the selected quality only, or every quality when
+    /// the picker is "Any".
+    #[test]
+    fn aodp_quality_fan_out_matches_the_picker() {
+        assert_eq!(aodp_qualities(Some(3)), vec![3]);
+        assert_eq!(aodp_qualities(None), vec![1, 2, 3, 4, 5]);
     }
 }

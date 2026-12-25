@@ -43,6 +43,9 @@ pub struct CloudStatus {
     pub enabled: bool,
     pub password_set: bool,
     pub worker_running: bool,
+    /// True while a worker thread is attached (even before its first pass),
+    /// so the UI knows to wake up sooner than the idle poll interval.
+    pub worker_active: bool,
     /// Whether the worker accepted the password (`None` until a pass resolved it).
     pub gate: Option<GateState>,
     pub last_outcome: Option<SyncOutcome>,
@@ -75,6 +78,17 @@ impl CloudStatus {
             );
         }
         if let Some(error) = self.last_error.as_deref() {
+            if let Some(outcome) = self.last_outcome {
+                let stats = outcome.stats;
+                return (
+                    format!(
+                        "Shared cloud: {error} — last good pass pushed {} · pulled {}",
+                        stats.pushed(),
+                        stats.pulled()
+                    ),
+                    CloudTone::Error,
+                );
+            }
             return (format!("Shared cloud: {error}"), CloudTone::Error);
         }
         if let Some(result) = self.manual_result.as_deref() {
@@ -139,6 +153,7 @@ fn format_since(seconds: u64) -> String {
 /// the real network thread.
 trait Worker: Send {
     fn notify(&self);
+    fn set_waker(&self, waker: std::sync::Arc<dyn Fn() + Send + Sync>);
     fn status(&self) -> WorkerStatus;
     fn is_running(&self) -> bool;
     fn stop(&mut self);
@@ -148,6 +163,10 @@ trait Worker: Send {
 impl Worker for SyncWorker {
     fn notify(&self) {
         SyncWorker::notify(self);
+    }
+
+    fn set_waker(&self, waker: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        SyncWorker::set_waker(self, waker);
     }
 
     fn status(&self) -> WorkerStatus {
@@ -180,6 +199,7 @@ pub struct CloudController {
     manual_receiver: Option<Receiver<ManualResult>>,
     manual_result: Option<String>,
     last_error: Option<String>,
+    waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl std::fmt::Debug for CloudController {
@@ -205,6 +225,17 @@ impl CloudController {
             manual_receiver: None,
             manual_result: None,
             last_error: None,
+            waker: None,
+        }
+    }
+
+    /// Register a callback invoked (from the sync thread) whenever a pull
+    /// writes rows, so the UI can repaint immediately. Takes effect for the
+    /// currently running worker and any worker started later.
+    pub fn set_waker(&mut self, waker: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.waker = Some(std::sync::Arc::clone(&waker));
+        if let Some(worker) = self.worker.as_ref() {
+            worker.set_waker(waker);
         }
     }
 
@@ -247,7 +278,12 @@ impl CloudController {
                 idle_tick: IDLE_TICK,
             };
             match spawn(self.db_path.clone(), sync_config, gate) {
-                Ok(worker) => self.worker = Some(worker),
+                Ok(worker) => {
+                    if let Some(waker) = self.waker.as_ref() {
+                        worker.set_waker(std::sync::Arc::clone(waker));
+                    }
+                    self.worker = Some(worker);
+                }
                 Err(error) => self.last_error = Some(format!("could not start sync: {error}")),
             }
         }
@@ -296,6 +332,7 @@ impl CloudController {
         self.manual_in_flight = true;
         let db_path = self.db_path.clone();
         let server = self.server;
+        let waker = self.waker.clone();
         let (tx, rx) = channel();
         self.manual_receiver = Some(rx);
         std::thread::spawn(move || {
@@ -303,6 +340,9 @@ impl CloudController {
             let result = sync_once(&db_path, server, &mut gate, REQUEST_TIMEOUT)
                 .map_err(|error| format!("sync failed: {error}"));
             let _ = tx.send(result);
+            if let Some(waker) = waker {
+                waker();
+            }
         });
     }
 
@@ -357,13 +397,15 @@ impl CloudController {
                 ..WorkerStatus::default()
             },
         };
+        let worker_active = self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_running());
         CloudStatus {
             enabled: config.enabled,
             password_set: !config.password.trim().is_empty(),
-            worker_running: self
-                .worker
-                .as_ref()
-                .is_some_and(|worker| worker.is_running() && worker_status.running),
+            worker_running: worker_active && worker_status.running,
+            worker_active,
             gate: worker_status.state,
             last_outcome: worker_status.last_outcome,
             last_error: self.last_error.clone().or(worker_status.last_error),
@@ -401,6 +443,8 @@ mod tests {
         fn notify(&self) {
             self.state.notified.store(true, Ordering::SeqCst);
         }
+
+        fn set_waker(&self, _waker: std::sync::Arc<dyn Fn() + Send + Sync>) {}
 
         fn status(&self) -> WorkerStatus {
             WorkerStatus {
