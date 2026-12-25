@@ -7,9 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use albion_rust_store::{Store, StoreError, StoredOrder};
+use albion_rust_store::{AodpPriceRecord, Store, StoreError, StoredOrder};
 
-use crate::locations::city_or_raw;
+use crate::locations::{canonical_location, city_or_raw};
 use crate::source::wire_to_silver;
 
 /// Best sell/buy for one item identity in one city.
@@ -83,6 +83,24 @@ struct Group {
     buy: Side,
 }
 
+impl Group {
+    fn into_row(self) -> PriceRow {
+        PriceRow {
+            city: city_or_raw(&self.location_id),
+            item_type_id: self.item_type_id,
+            location_id: self.location_id,
+            quality_level: self.quality_level,
+            enchantment_level: self.enchantment_level,
+            sell_price: self.sell.price,
+            sell_amount: self.sell.amount,
+            sell_at: self.sell.at,
+            buy_price: self.buy.price,
+            buy_amount: self.buy.amount,
+            buy_at: self.buy.at,
+        }
+    }
+}
+
 /// Build per-city best sell/buy rows for `item_type_id` from the local store.
 pub fn price_check(
     store: &Store,
@@ -95,6 +113,14 @@ pub fn price_check(
 }
 
 /// Aggregate already-fetched latest orders into best sell/buy rows.
+///
+/// Rows are grouped by canonical city (see
+/// [`crate::locations::canonical_location`]), not by raw location id: a city
+/// can be captured under two ids (the market zone and the bank/city zone, e.g.
+/// `0006` Bank of Thetford and `0007` Thetford Market), and those are one
+/// market, so they fold into a single city row taking the cheapest sell and
+/// highest buy. The kept `location_id` is the smallest raw id in the group so
+/// the row stays stable for a given set of rows.
 #[must_use]
 pub fn aggregate(orders: &[StoredOrder]) -> Vec<PriceRow> {
     let mut groups: BTreeMap<(i64, i64, String), Group> = BTreeMap::new();
@@ -103,11 +129,13 @@ pub fn aggregate(orders: &[StoredOrder]) -> Vec<PriceRow> {
         let key = (
             order.quality_level,
             order.enchantment_level,
-            order.location_id.clone(),
+            canonical_location(&order.location_id),
         );
         let group = groups.entry(key).or_default();
         group.item_type_id.clone_from(&order.item_type_id);
-        group.location_id.clone_from(&order.location_id);
+        if group.location_id.is_empty() || order.location_id < group.location_id {
+            group.location_id.clone_from(&order.location_id);
+        }
         group.quality_level = order.quality_level;
         group.enchantment_level = order.enchantment_level;
         match order.auction_type.as_str() {
@@ -121,22 +149,92 @@ pub fn aggregate(orders: &[StoredOrder]) -> Vec<PriceRow> {
         }
     }
 
-    groups
-        .into_values()
-        .map(|group| PriceRow {
-            city: city_or_raw(&group.location_id),
-            item_type_id: group.item_type_id,
-            location_id: group.location_id,
-            quality_level: group.quality_level,
-            enchantment_level: group.enchantment_level,
-            sell_price: group.sell.price,
-            sell_amount: group.sell.amount,
-            sell_at: group.sell.at,
-            buy_price: group.buy.price,
-            buy_amount: group.buy.amount,
-            buy_at: group.buy.at,
+    groups.into_values().map(Group::into_row).collect()
+}
+
+/// Per-city best sell/buy rows for one item from the local orders plus cached
+/// AODP rows, with the newer value per side winning.
+///
+/// Local rows are aggregated exactly like [`aggregate`] (canonical city,
+/// smallest raw id kept, real order amounts). Cached AODP rows are keyed by
+/// city name — the canonical city name local rows fold into — and each side is
+/// merged in only when its AODP timestamp is strictly newer than the local
+/// capture; an equal timestamp keeps the local side (its amount is real).
+/// A city that only AODP knows about still appears, with the AODP price and
+/// `amount = 0`.
+#[must_use]
+pub fn merge_aodp(mut rows: Vec<PriceRow>, aodp: &[AodpPriceRecord]) -> Vec<PriceRow> {
+    if aodp.is_empty() {
+        return rows;
+    }
+    let mut index: BTreeMap<(i64, i64, String), usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(position, row)| {
+            (
+                (row.quality_level, row.enchantment_level, row.city.clone()),
+                position,
+            )
         })
-        .collect()
+        .collect();
+
+    for record in aodp {
+        let city = canonical_location(&record.location_id);
+        let key = (record.quality_level, 0, city.clone());
+        let position = match index.get(&key) {
+            Some(position) => *position,
+            None => {
+                rows.push(PriceRow {
+                    item_type_id: record.item_type_id.clone(),
+                    location_id: record.location_id.clone(),
+                    city: city.clone(),
+                    quality_level: record.quality_level,
+                    enchantment_level: 0,
+                    sell_price: None,
+                    sell_amount: 0,
+                    sell_at: None,
+                    buy_price: None,
+                    buy_amount: 0,
+                    buy_at: None,
+                });
+                let position = rows.len() - 1;
+                index.insert(key, position);
+                position
+            }
+        };
+        let row = &mut rows[position];
+        let sell_at = record
+            .sell_price_min_date
+            .as_deref()
+            .and_then(albion_rust_aodp::parse_price_date);
+        let buy_at = record
+            .buy_price_max_date
+            .as_deref()
+            .and_then(albion_rust_aodp::parse_price_date);
+        if side_newer(row.sell_at, sell_at) && record.sell_price_min > 0 {
+            row.sell_price = Some(record.sell_price_min);
+            row.sell_amount = 0;
+            row.sell_at = sell_at;
+        }
+        if side_newer(row.buy_at, buy_at) && record.buy_price_max > 0 {
+            row.buy_price = Some(record.buy_price_max);
+            row.buy_amount = 0;
+            row.buy_at = buy_at;
+        }
+    }
+    rows
+}
+
+/// Whether an AODP side (`aodp_at`) is an improvement over the current local
+/// side (`local_at`): only a strictly newer AODP observation replaces a local
+/// one, and an AODP side with no timestamp is used only when the local side is
+/// missing.
+fn side_newer(local_at: Option<i64>, aodp_at: Option<i64>) -> bool {
+    match (local_at, aodp_at) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(local_at), Some(aodp_at)) => aodp_at > local_at,
+    }
 }
 
 #[cfg(test)]
@@ -237,5 +335,158 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].quality_level, 2);
         assert_eq!(filtered[0].sell_price, Some(70));
+    }
+
+    /// A row captured under the bank zone (`0006`, Bank of Thetford) and one
+    /// captured under the market zone (`0007`, Thetford Market) are the same
+    /// market: the price checker shows one Thetford row taking the cheaper
+    /// sell and higher buy, instead of two rows with duplicate/partial data.
+    #[test]
+    fn folds_bank_and_market_zone_ids_into_one_city_row() {
+        let mut store = Store::open_in_memory().expect("open");
+        insert(
+            &mut store,
+            vec![
+                order(1, "0006", "offer", 940_000, 4),
+                order(2, "0006", "request", 810_000, 2),
+            ],
+            "h1",
+        );
+        insert(
+            &mut store,
+            vec![
+                order(3, "0007", "offer", 910_000, 5),
+                order(4, "0007", "request", 830_000, 3),
+            ],
+            "h2",
+        );
+        let rows = price_check(&store, "T4_SOUL", None, None).unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "bank and market zones must fold into one row"
+        );
+        let row = &rows[0];
+        assert_eq!(row.city, "Thetford");
+        assert_eq!(row.location_id, "0006", "keeps the stable smallest raw id");
+        assert_eq!(row.sell_price, Some(91));
+        assert_eq!(row.sell_amount, 5);
+        assert_eq!(row.buy_price, Some(83));
+        assert_eq!(row.buy_amount, 3);
+    }
+
+    #[test]
+    fn aggregate_folds_raw_ids_without_a_store() {
+        let stored = |id: i64, location: &str, kind: &str, wire: i64, amount: i64| StoredOrder {
+            order_id: id,
+            item_type_id: "T4_SOUL".to_string(),
+            item_group_type_id: None,
+            location_id: location.to_string(),
+            quality_level: 1,
+            enchantment_level: 0,
+            unit_price_silver: wire,
+            amount,
+            auction_type: kind.to_string(),
+            expires: None,
+            source: "capture".to_string(),
+            observed_at: 1_000,
+        };
+        let rows = aggregate(&[
+            stored(1, "0006", "offer", 920_000, 1),
+            stored(2, "0007", "offer", 910_000, 2),
+            stored(3, "3006", "request", 830_000, 1),
+            stored(4, "3005", "request", 840_000, 1),
+        ]);
+        assert_eq!(rows.len(), 2);
+        let thetford = rows.iter().find(|row| row.city == "Thetford").unwrap();
+        assert_eq!(thetford.sell_price, Some(91));
+        assert_eq!(thetford.sell_amount, 2);
+        let caerleon = rows.iter().find(|row| row.city == "Caerleon").unwrap();
+        assert_eq!(caerleon.buy_price, Some(84));
+        assert_eq!(caerleon.buy_amount, 1);
+    }
+
+    fn aodp_record(
+        location: &str,
+        quality: i64,
+        sell: i64,
+        sell_date: Option<&str>,
+        buy: i64,
+        buy_date: Option<&str>,
+    ) -> AodpPriceRecord {
+        AodpPriceRecord {
+            server_id: 2,
+            item_type_id: "T4_SOUL".to_string(),
+            quality_level: quality,
+            location_id: location.to_string(),
+            sell_price_min: sell,
+            sell_price_min_date: sell_date.map(str::to_string),
+            buy_price_max: buy,
+            buy_price_max_date: buy_date.map(str::to_string),
+            fetched_at: 2_000,
+        }
+    }
+
+    #[test]
+    fn merge_aodp_keeps_the_newer_side_per_city() {
+        let mut store = Store::open_in_memory().expect("open");
+        insert(
+            &mut store,
+            vec![order(1, "0007", "offer", 910_000, 5)],
+            "h1",
+        );
+        // Capture is stamped 1_000 ms (1 Jan 1970 + 1s); AODP dates are real
+        // dates, so an AODP row dated 1970-01-01T00:00:02 is newer than the
+        // capture and its sell side wins, while an older buy side is ignored.
+        let rows = price_check(&store, "T4_SOUL", None, None).unwrap();
+        let merged = merge_aodp(
+            rows,
+            &[aodp_record(
+                "Thetford",
+                1,
+                77,
+                Some("1970-01-01T00:00:02"),
+                60,
+                Some("1969-12-31T23:59:00"),
+            )],
+        );
+        assert_eq!(merged.len(), 1);
+        let row = &merged[0];
+        assert_eq!(row.city, "Thetford");
+        assert_eq!(row.sell_price, Some(77), "newer AODP sell side wins");
+        assert_eq!(row.sell_amount, 0, "AODP has no order amount");
+        assert_eq!(
+            row.buy_price,
+            Some(60),
+            "an AODP side fills a missing local side regardless of age"
+        );
+    }
+
+    #[test]
+    fn merge_aodp_adds_cities_only_aodp_knows() {
+        let mut store = Store::open_in_memory().expect("open");
+        insert(
+            &mut store,
+            vec![order(1, "0007", "offer", 910_000, 5)],
+            "h1",
+        );
+        let rows = price_check(&store, "T4_SOUL", None, None).unwrap();
+        let merged = merge_aodp(
+            rows,
+            &[
+                aodp_record("Thetford", 1, 80, Some("1969-12-31T23:00:00"), 0, None),
+                aodp_record("Martlock", 1, 85, Some("2026-12-25T10:00:00"), 0, None),
+            ],
+        );
+        assert_eq!(merged.len(), 2);
+        let thetford = merged.iter().find(|row| row.city == "Thetford").unwrap();
+        assert_eq!(
+            thetford.sell_price,
+            Some(91),
+            "older AODP never overrides a local capture"
+        );
+        let martlock = merged.iter().find(|row| row.city == "Martlock").unwrap();
+        assert_eq!(martlock.sell_price, Some(85));
+        assert_eq!(martlock.sell_amount, 0);
     }
 }

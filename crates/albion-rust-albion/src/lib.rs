@@ -28,7 +28,7 @@ pub use code::{
 };
 pub use dedup::{Deduplicator, fnv1a64_hex};
 pub use dispatch::Dispatcher;
-pub use location::{is_valid_location, normalize_location_id};
+pub use location::{is_known_market_location, is_valid_location, normalize_location_id};
 pub use model::{
     AuctionSource, GoldPricesObservation, HistoryRequest, MarketHistoriesObservation,
     MarketHistoryEntry, MarketOrder, MarketOrdersObservation, Observation, RequestContext,

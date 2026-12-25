@@ -19,8 +19,8 @@ pub use build::{
     BoardQuery, BuiltBoard, MarketError, PriceSource, build_board, build_board_with_store,
 };
 pub use format::{format_share, format_share_with, quality_name};
-pub use locations::{city_name, city_or_raw};
-pub use price_check::{PriceRow, price_check};
+pub use locations::{canonical_location, city_name, city_or_raw, is_known_market_id, numeric_id};
+pub use price_check::{PriceRow, merge_aodp, price_check};
 pub use source::{local_quotes, quotes_from_cached, quotes_from_prices, wire_to_silver};
 
 /// The five royal cities plus Brecilien, the default comparison set.

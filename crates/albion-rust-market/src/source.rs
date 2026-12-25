@@ -4,7 +4,7 @@ use albion_rust_aodp::PriceRow;
 use albion_rust_store::{AodpPriceRecord, Store, StoreError};
 
 use crate::board::{Board, CityQuote, Quote};
-use crate::locations::city_or_raw;
+use crate::locations::canonical_location;
 
 /// Local wire prices are `silver * 10 000`.
 const WIRE_SCALE: i64 = 10_000;
@@ -106,7 +106,7 @@ pub fn local_quotes(
         if min_observed_at.is_some_and(|cutoff| order.observed_at < cutoff) {
             continue;
         }
-        let city = city_or_raw(&order.location_id);
+        let city = canonical_location(&order.location_id);
         if !cities.is_empty()
             && !cities
                 .iter()
@@ -382,6 +382,46 @@ mod tests {
         assert_eq!(quotes[0].location_id, "3004");
         assert_eq!(quotes[0].quote.cheapest_ask, Some(579_999));
         assert_eq!(quotes[0].quote.best_bid, Some(90_000));
+    }
+
+    /// Bank and market zone ids of one city fold into a single quote, using
+    /// the same canonical city key as the price checker.
+    #[test]
+    fn folds_bank_and_market_zone_ids_from_the_store() {
+        let mut store = Store::open_in_memory().expect("open");
+        let observation = Observation::MarketOrders(albion_rust_albion::MarketOrdersObservation {
+            source: AuctionSource::Offers,
+            server_id: None,
+            location_id: "0007".to_string(),
+            context: None,
+            snapshot_hash: "h".to_string(),
+            orders: vec![
+                albion_rust_albion::MarketOrder {
+                    id: 1,
+                    item_type_id: "T4_SOUL".to_string(),
+                    location_id: Some("0006".to_string()),
+                    unit_price_silver: 910_000,
+                    amount: 5,
+                    auction_type: "offer".to_string(),
+                    ..Default::default()
+                },
+                albion_rust_albion::MarketOrder {
+                    id: 2,
+                    item_type_id: "T4_SOUL".to_string(),
+                    location_id: Some("0007".to_string()),
+                    unit_price_silver: 900_000,
+                    amount: 1,
+                    auction_type: "offer".to_string(),
+                    ..Default::default()
+                },
+            ],
+        });
+        store.insert_observations(&[observation], 1_000).unwrap();
+        let quotes = local_quotes(&store, "T4_SOUL", 0, 0, &[], None).unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].city, "Thetford");
+        assert_eq!(quotes[0].quote.cheapest_ask, Some(90));
+        assert_eq!(quotes[0].quote.best_bid, None);
     }
 
     /// An unknown location id keeps its raw id as the city label and is kept
