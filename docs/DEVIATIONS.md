@@ -86,6 +86,26 @@ deliberately.
    contacts the network when enabled (an explicit `--endpoint` also opts in, for
    mock-server testing).
 
+## Desktop view: AODP off by default
+
+The Go client only talks to the AODP network endpoints it is built around. Our
+desktop view is local-first and defaults both market tabs to local capture and
+cloud-pulled rows; the AODP read API is an explicit per-panel toggle.
+
+1. **Off by default in both panels.** The `Best price` and `Price checker` tabs
+   each have a **Use AODP (live prices)** checkbox, default off. With it off
+   they render local + shared-cloud rows only; with it on, the store's AODP
+   cache is merged in (newer side per canonical city wins) and the *Fetch*
+   button — disabled with an "auto" hint while the toggle is off — forces a
+   cache-bypassing read.
+2. **Auto-refresh always on.** Best price rebuilds when any board setting or
+   the store's `data_version` changes, without a *Fetch* click; the 1.5 s
+   interval is a rate limit only. Same-frame refreshes of Live, Price checker
+   and Best price (the cloud-pull propagation work) are scheduled as a later
+   phase.
+3. **CLI unchanged.** `albion-rust best` keeps its `--source auto|aodp|local`
+   default of `auto`, so the command line still matches the earlier behavior.
+
 ## Shared cloud sync
 
 The Go client has no shared-cloud path; this build adds an opt-in one to share

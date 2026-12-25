@@ -288,12 +288,16 @@ is never logged (the config's `Debug` redacts it).
 In the desktop view the top bar has a **Shared cloud** checkbox, a masked
 **Password** field (with **Show** to reveal it), a **Sync now** button and a
 status line showing the last push/pull counts or the error (wrong
-password, network failure). Toggling or changing the password restarts the
-background sync worker and saves `[cloud]` back to `config.toml`; the worker
-runs on a plain thread, wakes when the store gains rows and on a 60 s
-backstop tick, and pushes new local rows while pulling the partner's (pulled
-rows are tagged `cloud:<device>:` so they are never echoed back). The same
-work is available from the CLI: `albion-rust cloud status|test|sync`.
+password, network failure). The error line keeps the last good push/pull counts
+and a **Copy diagnostics** button appears next to it while an error is shown.
+Toggling or changing the password restarts the background sync worker and saves
+`[cloud]` back to `config.toml`; the worker runs on a plain thread, wakes when
+the store gains rows and on a 60 s backstop tick, and pushes new local rows
+while pulling the partner's (pulled rows are tagged `cloud:<device>:` so they
+are never echoed back). A pull that writes rows wakes the window immediately,
+and while the worker is attached the view polls at least once a second so a
+push/pull outcome appears without waiting for the 5 s poll. The same work is
+available from the CLI: `albion-rust cloud status|test|sync`.
 
 The desktop view makes **no** network calls for icons or names unless you set
 these flags or flip the **Icons** / **Names** checkboxes in the toolbar. Both
@@ -303,11 +307,15 @@ HTTP client and a two-worker pool and are cached on disk. The `desktop-lite`
 build compiles icon/name support out entirely (see below).
 
 The view polls the store every `--poll-seconds` (default **5**). Each poll only
-reads the cheap summary (session, row counts, queue, gold); the snapshot table,
-item searches, the selected item's price check, and the favorites list are
+reads the cheap summary (session, row counts, queue, gold) plus the store's
+`data_version` and `orders_revision` fingerprints; the snapshot table, item
+searches, the selected item's price check, and the favorites list are
 re-queried only when the store changed, the filters did, or a capture landed.
-Repaints happen immediately on those events, so a slower poll costs nothing in
-responsiveness.
+A change refreshes the Live table, Price checker and Best-price search in the
+same frame regardless of the active tab, and queues the Best-price board rebuild.
+Cloud pulls and capture writes both wake the window immediately, and while the
+sync worker is running the view repaints at least once a second. Repaints happen
+immediately on those events, so a slower poll costs nothing in responsiveness.
 
 The local database defaults to
 `%LOCALAPPDATA%\albion-rust\albion-rust.sqlite` on Windows or
@@ -329,8 +337,10 @@ A local-first **egui/eframe** window that reads the local SQLite store and polls
 it on an interval; it never blocks capture. It makes no telemetry or account
 calls, but it does make read-only HTTPS requests to public endpoints: item icons
 from `render.albiononline.com`, item names from `gameinfo.albiononline.com` (both
-cached on disk), and the AODP read API when the Best-price tab uses its `auto`
-or `aodp` source. Build once with the `ui` feature (pulls in eframe), then run:
+cached on disk), and the AODP read API only when the **Use AODP (live prices)**
+toggle is on in the Best-price or Price checker tab (off by default; both tabs
+read local capture and cloud-pulled rows otherwise). Build once with the `ui`
+feature (pulls in eframe), then run:
 
 ```sh
 cargo run -p albion-rust-app --features ui -- ui
@@ -395,6 +405,21 @@ This writes `Albion Rust` (`target\release`) and `Albion Rust (Lite)`
 (`target\release-lite`, built with `--target-dir` so both can coexist) on the
 Desktop, each launching the `ui` subcommand with that icon.
 
+### Logs, crash files and "Copy diagnostics"
+
+Every build writes a rolling log to
+`%LOCALAPPDATA%\albion-rust\logs\albion-rust.log` (capped at ~2 MB, rotated to
+`albion-rust.log.1`) alongside the console/stderr output; `RUST_LOG` overrides
+the default `albion_rust=info,warn` filter as before. A panic logs its message
+and backtrace and drops a `logs\crash-<timestamp>.txt` file the partner can
+send back.
+
+The desktop header has a **Copy diagnostics** button: it copies the version,
+database and log paths, capture counters (including `store failed`), cloud
+status, the last error, and the last 200 log lines to the clipboard so the
+partner can paste them into chat. No password or player-identifying data is
+included.
+
 ### "Packets arrive but no rows" (session location unknown)
 
 City market orders ship `LocationId:null`, so each order is attributed to the
@@ -411,14 +436,41 @@ Fix it either way:
   (e.g. `4002` = Fort Sterling). It now applies **immediately, even while
   capturing** (no Stop/Start) and is saved to the store, so it is remembered and
   auto-filled next launch. Common ids: `4002` Fort Sterling, `3005` Caerleon,
-  `3008` Martlock, `2004` Bridgewatch, `1002` Lymhurst, `0007` Thetford.
-  A pinned override is kept across zone changes until you change it, so it also
-  works in cities whose id is not in this list (e.g. Brecilien `5003`).
+  `3008` Martlock, `2004` Bridgewatch, `1002` Lymhurst, `0007` Thetford (the
+  city and bank zone ids below also work). A pinned override is kept across zone
+  changes until you change it, so it also works in cities whose id is not in
+  this list (e.g. Brecilien `5003`).
 - **Zone once:** enter a city while capture is running; `opChangeCluster`/`opJoin`
   will set the location and rows will start appearing. Leaving a city for a zone
   that is not a city market location (wild, mists, or an unknown cluster)
   invalidates the learned city, so orders from the new zone are buffered instead
   of being written to the city you just left.
+
+#### Location ids
+
+A city can be reported under its **market** zone, its **city** zone, or a
+**bank** zone, and all of them are the same market. The store keeps the raw id
+it saw (for upload fidelity), and the UI folds them into one city row:
+
+| City | Market zone | City zone | Bank zone |
+|---|---|---|---|
+| Thetford | `0007` | `0000` | `0006` |
+| Lymhurst | `1002` | `1000` | `1001` |
+| Bridgewatch | `2004` | `2000` | `2003` |
+| Martlock | `3008` | `3004` | `3007` |
+| Fort Sterling | `4002` | `4000` | `4001` |
+| Caerleon | `3005` | — | `3006` |
+
+Live rows and the Price checker show the city name (hover for the raw id), so a
+`0006` capture appears as Thetford and merges with `0007` rows instead of
+showing a second Thetford row under `0006`. Other ids (`3003` Black Market,
+`3002` Highland Cross, `2002` Steppe Cross, `5003` Brecilien) resolve too; an
+unknown id such as `4008` keeps its raw value.
+
+The header's `(market)` badge only lights up for ids in this table or the
+special forms (`BLACKBANK-*`, `*-HellDen`, `*-Auction2`, `@ISLAND@<uuid>`):
+capture itself still accepts any plausible numeric id, since the operator may
+pin a city the table does not list.
 
 This is a known, documented behavior (not a decode fault): the app logs
 `dropping market orders: no order resolved to a location` on each dropped
@@ -438,7 +490,10 @@ panel shows the resolved adapter next to `device:` when auto-select is active.
 Finds where to place a buy order, where to buy instantly, and where to sell an
 item across the royal cities, merging the **AODP read API** (`/api/v2/stats/prices`,
 all cities in one call) with your **local captures** (the newer value per side
-wins). Useful on servers where AODP coverage is thin:
+wins). The CLI defaults to `--source auto`; the desktop `Best price` tab defaults
+to local capture + cloud-pulled rows only and reads the AODP read API only when
+**Use AODP (live prices)** is ticked. Useful on servers where AODP coverage is
+thin:
 
 ```sh
 albion-rust best --item T4_SOUL --premium
@@ -478,21 +533,32 @@ instead of typing its id. AODP responses are cached in the store
 (`--max-age` seconds, `--no-cache` to bypass) and echoed with a warning if the
 read API is unreachable (falls back to local data).
 
-The Best-price board keeps one row per raw `location_id`, matching the price
-checker: a city can be captured under two ids (the market zone and the city
-zone, e.g. `3004` and `3008` both map to Martlock) and collapsing them would
-hide the price of the other location. `--max-local-age` (default `0`, keep
-everything) can still hide local observations older than N seconds; it is off
-by default so the Best price tab shows everything the price checker shows.
+The Best-price board folds the market/city/bank zone ids of one city into a
+single row (the same canonical city table as the price checker: `3004`, `3007`
+and `3008` all map to Martlock), so the board never shows a city twice. The
+board's local leg uses the same fold as the price checker, so the two tabs agree.
+`--max-local-age` (default `0`, keep everything) can still hide local
+observations older than N seconds; it is off by default so the Best price tab
+shows everything the price checker shows.
 
-In the `Best price` tab, **Live (auto-refresh from capture)** rebuilds the
-board whenever the store's `data_version` changes, and a board is tracked
-against the `data_version` it was built from: if a capture lands while a fetch
-is in flight, the board is rebuilt rather than left showing older rows. When a
-newer local capture beats the AODP quote currently on the board, one
-cache-bypassing AODP refresh is forced before the board is shown. Tick **Local
-captures only (ignore AODP)** to compare local captures alone, the same data
-the price checker shows.
+In the `Best price` tab the board rebuilds automatically: selecting an item (or
+changing tier, enchantment, quality, source, server or city filter) or new local
+or cloud-pulled rows set a refresh that runs on the next frame without pressing
+**Fetch**. A 1.5 s interval only rate-limits those rebuilds. The board is
+tracked against the store's `data_version`: if rows land while a fetch is in
+flight, the board is rebuilt rather than left showing older rows, and the
+results header warns when the store changed since the board was built.
+
+**Use AODP (live prices)** is the AODP toggle and is **off by default**: the
+board then reads local capture and cloud-pulled rows only, the same data the
+price checker shows. With the toggle on, the AODP read API is merged in (newer
+value per side wins; when a newer local capture beats the AODP quote, one
+cache-bypassing AODP refresh is forced) and **Fetch** becomes enabled as a
+force-refresh that bypasses the price cache. With the toggle off, **Fetch** is
+disabled with an "auto" hint. The price checker has the same toggle; when it is
+on, cached AODP rows are merged into its table (newer side per city wins, a
+city only AODP knows still appears with an amount of 0), and its **Fetch** button
+forces a fresh AODP read.
 
 ## Live capture on Windows
 
