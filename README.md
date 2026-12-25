@@ -241,17 +241,23 @@ password = ""               # shared password (the gate); never logged
 
 Two clients can share observed market rows (orders, price history, gold) through
 a shared Postgres project (Supabase). It is **off by default**: nothing leaves
-the machine until you set `[cloud] enabled = true` and the shared password. The
-project URL and its publishable key are baked into the binary; the publishable
-key grants nothing on its own because every shared table is behind RLS and the
-only callable paths are the two `cloud_*` RPCs, which accept a key only if its
-`sha256(password)` is registered in `shared_devices`. The raw password never
-leaves the machine and is never logged (the config's `Debug` redacts it).
+the machine until you tick **Shared cloud** (or set `[cloud] enabled = true`)
+and enter the shared password. The project URL and its publishable key are
+baked into the binary; the publishable key grants nothing on its own because
+every shared table is behind RLS and the only callable paths are the two
+`cloud_*` RPCs, which accept a key only if its `sha256(password)` is
+registered in `shared_devices`. The raw password never leaves the machine and
+is never logged (the config's `Debug` redacts it).
 
-Use `albion-rust cloud status|test|sync`: `status` shows the gate state and
-watermarks, `test` does one authenticated round-trip, `sync` runs one
-push+pull pass and prints the row counts. Pulled rows are tagged
-`cloud:<device>:` so they are never pushed back.
+In the desktop view the top bar has a **Shared cloud** checkbox, a masked
+**Password** field (with **Show** to reveal it), a **Sync now** button and a
+status line showing the last push/pull counts or the error (wrong
+password, network failure). Toggling or changing the password restarts the
+background sync worker and saves `[cloud]` back to `config.toml`; the worker
+runs on a plain thread, wakes when the store gains rows and on a 60 s
+backstop tick, and pushes new local rows while pulling the partner's (pulled
+rows are tagged `cloud:<device>:` so they are never echoed back). The same
+work is available from the CLI: `albion-rust cloud status|test|sync`.
 
 The desktop view makes **no** network calls for icons or names unless you set
 these flags or flip the **Icons** / **Names** checkboxes in the toolbar. Both
@@ -299,7 +305,9 @@ cargo run -p albion-rust-app --features ui -- ui --db .\test.db --poll-seconds 5
 It shows the latest-order snapshot per item/location (with a staleness age and
 color badge), item-id and location filters, session state (server, character,
 location, valid market), local store counts, upload-queue counters, and the
-latest gold price. The `ui` feature is opt-in so the default
+latest gold price. The toolbar also holds the **Shared cloud** toggle, masked
+password field, **Sync now** button and status line (see
+[Shared cloud](#shared-cloud)). The `ui` feature is opt-in so the default
 `cargo test --workspace` stays light; the shell lives in the `albion-rust-ui`
 crate.
 

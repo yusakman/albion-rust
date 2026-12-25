@@ -126,6 +126,22 @@ impl Config {
     pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
         toml::to_string_pretty(self)
     }
+
+    /// Write the config back to `path`, creating the parent directory.
+    ///
+    /// Used by the desktop view to remember the `[cloud]` toggle and password
+    /// when the user changes them. The file is written atomically (temp file
+    /// renamed over the target) so a crashed save cannot leave a truncated
+    /// `config.toml` and lose the user's other settings.
+    pub fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let rendered = self.to_toml().map_err(std::io::Error::other)?;
+        let temp = path.with_extension("toml.tmp");
+        std::fs::write(&temp, rendered)?;
+        std::fs::rename(&temp, path)
+    }
 }
 
 #[cfg(test)]
@@ -182,5 +198,24 @@ mod tests {
         let rendered = cfg.to_toml().expect("serializes");
         let parsed = Config::from_toml(&rendered).expect("parses");
         assert_eq!(parsed.cloud.password, "hunter2");
+    }
+
+    #[test]
+    fn save_to_path_creates_parent_and_round_trips() {
+        let dir =
+            std::env::temp_dir().join(format!("albion-rust-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("config.toml");
+        let mut cfg = Config::default();
+        cfg.cloud.enabled = true;
+        cfg.cloud.password = "secret".to_string();
+        cfg.save_to_path(&path).expect("saves");
+
+        let src = std::fs::read_to_string(&path).expect("written");
+        let loaded = Config::from_toml(&src).expect("reparses");
+        assert!(loaded.cloud.enabled);
+        assert_eq!(loaded.cloud.password, "secret");
+        assert!(!path.with_extension("toml.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

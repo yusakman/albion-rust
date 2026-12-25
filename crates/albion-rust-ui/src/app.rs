@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use albion_rust_core::ServerId;
 use albion_rust_core::clock::unix_millis;
+use albion_rust_core::config::{CloudConfig, Config};
 use albion_rust_market::{
     Board, BoardQuery, PriceRow, PriceSource, TaxConfig, build_board_with_store, format_share_with,
     price_check, quality_name,
@@ -24,6 +25,7 @@ use eframe::egui;
 
 #[cfg(feature = "live")]
 use crate::capture::{CaptureController, CapturedItem};
+use crate::cloud::{CloudController, CloudTone};
 use crate::icons::{IconCache, icon_cell};
 use crate::media::{MediaReceiver, media_channel};
 use crate::names::NameCache;
@@ -52,6 +54,11 @@ pub struct UiOptions {
     pub icons: bool,
     /// Resolve item names from Albion's gameinfo endpoint (off by default).
     pub names: bool,
+    /// Active config (all settings, so the UI can persist the cloud toggle and
+    /// password back to the config file).
+    pub config: Config,
+    /// Path the config was loaded from (where a UI change is saved).
+    pub config_path: Option<PathBuf>,
 }
 
 /// Icon bytes compiled into the binary; shared with the exe resource.
@@ -356,6 +363,13 @@ struct App {
     live_item: Option<CapturedItem>,
     #[cfg(feature = "live")]
     capture: CaptureController,
+    cloud: CloudController,
+    cloud_config: CloudConfig,
+    config: Config,
+    config_path: Option<PathBuf>,
+    config_error: Option<String>,
+    cloud_password_visible: bool,
+    cloud_status: crate::cloud::CloudStatus,
 }
 
 impl App {
@@ -368,6 +382,9 @@ impl App {
             icons: options.icons,
             names: options.names,
         };
+        let cloud_config = options.config.cloud.clone();
+        let mut cloud = CloudController::new(options.db_path.clone(), options.config.server);
+        cloud.apply_config(&cloud_config);
         let mut app = Self {
             store: Store::open(&options.db_path).ok(),
             queue: Queue::open(&options.db_path).ok(),
@@ -400,7 +417,15 @@ impl App {
             live_item: None,
             #[cfg(feature = "live")]
             capture,
+            cloud,
+            cloud_config,
+            config: options.config,
+            config_path: options.config_path,
+            config_error: None,
+            cloud_password_visible: false,
+            cloud_status: crate::cloud::CloudStatus::default(),
         };
+        app.cloud_status = app.cloud.status(&app.cloud_config);
         #[cfg(feature = "live")]
         {
             let ctx = app.ctx.clone();
@@ -416,6 +441,41 @@ impl App {
             }
         }
         app
+    }
+
+    /// Persist the current config (including the `[cloud]` toggle and password)
+    /// to `config_path`. A failed save is surfaced in the toolbar instead of
+    /// being swallowed: the toggle still takes effect for this session, but the
+    /// user should know it was not remembered.
+    fn save_config(&mut self) {
+        self.config.cloud = self.cloud_config.clone();
+        self.config.ui.icons = self.icons.is_enabled();
+        self.config.ui.names = self.names.is_enabled();
+        let Some(path) = self.config_path.clone() else {
+            self.config_error = Some("no config path; cloud settings are session-only".to_string());
+            return;
+        };
+        match self.config.save_to_path(&path) {
+            Ok(()) => self.config_error = None,
+            Err(error) => {
+                self.config_error = Some(format!("could not save {}: {error}", path.display()));
+            }
+        }
+    }
+
+    /// Apply a changed `[cloud]` toggle/password: restart the worker when the
+    /// gate changes and wake the UI so the status line updates immediately.
+    fn cloud_config_changed(&mut self) {
+        self.cloud.apply_config(&self.cloud_config);
+        self.cloud_status = self.cloud.status(&self.cloud_config);
+        self.save_config();
+    }
+
+    /// Per-frame cloud poll: collect the manual-sync result and take a cheap
+    /// status snapshot.
+    fn refresh_cloud(&mut self) {
+        self.cloud.poll();
+        self.cloud_status = self.cloud.status(&self.cloud_config);
     }
 
     /// Poll cycle: always read the cheap summary, and only re-run the expensive
@@ -440,6 +500,7 @@ impl App {
         self.dirty = false;
         self.data_version = version;
         self.refresh_expensive();
+        self.cloud.notify_store_written();
     }
 
     /// Session meta, counts, queue diagnostics and the latest gold price: cheap
@@ -623,6 +684,7 @@ impl eframe::App for App {
         let media_busy = self.icons.is_busy() || self.names.is_busy();
         let fetch_was_pending = self.best.loading;
         self.poll_best_fetch();
+        self.refresh_cloud();
         #[cfg(feature = "live")]
         {
             self.capture.tick();
@@ -698,6 +760,7 @@ impl App {
                     .changed()
                 {
                     self.icons.set_enabled(icons);
+                    self.save_config();
                     self.dirty = true;
                 }
                 let mut names = self.names.is_enabled();
@@ -707,11 +770,75 @@ impl App {
                     .changed()
                 {
                     self.names.set_enabled(names);
+                    self.save_config();
                     self.dirty = true;
                 }
             });
         });
+        self.cloud_bar(ui);
         if let Some(error) = self.error.as_deref() {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+    }
+
+    /// Shared-cloud controls: master toggle, masked password field, one
+    /// status line with the last sync counts, and a manual *Sync now* button.
+    /// Everything here only writes the local config and talks to
+    /// [`CloudController`]; the network work runs on the sync worker thread.
+    fn cloud_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let mut enabled = self.cloud_config.enabled;
+            let toggle = ui
+                .checkbox(&mut enabled, "Shared cloud")
+                .on_hover_text(
+                    "Push new local market rows to the shared project and pull the partner's. Off = nothing leaves this machine.",
+                );
+            if toggle.changed() {
+                self.cloud_config.enabled = enabled;
+                self.cloud_config_changed();
+            }
+
+            ui.label("Password");
+            let password = egui::TextEdit::singleline(&mut self.cloud_config.password)
+                .password(!self.cloud_password_visible)
+                .hint_text("shared cloud password")
+                .desired_width(180.0);
+            let response = ui.add(password).on_hover_text(
+                "The shared password is the gate; it is stored locally and never logged.",
+            );
+            if response.changed() {
+                self.cloud_config_changed();
+            }
+            if ui
+                .selectable_label(self.cloud_password_visible, "Show")
+                .on_hover_text("Temporarily reveal the password field")
+                .clicked()
+            {
+                self.cloud_password_visible = !self.cloud_password_visible;
+            }
+
+            let can_sync = self.cloud_config.enabled
+                && !self.cloud_config.password.trim().is_empty()
+                && !self.cloud_status.manual_in_flight;
+            if ui
+                .add_enabled(can_sync, egui::Button::new("Sync now"))
+                .on_hover_text("One push+pull pass against the shared project")
+                .clicked()
+            {
+                self.cloud.sync_now(&self.cloud_config);
+                self.cloud_status = self.cloud.status(&self.cloud_config);
+            }
+        });
+        let (text, tone) = self.cloud_status.line();
+        let color = match tone {
+            CloudTone::Off => egui::Color32::GRAY,
+            CloudTone::Waiting => waiting_color(),
+            CloudTone::Ok => egui::Color32::LIGHT_GREEN,
+            CloudTone::Warn => egui::Color32::from_rgb(0xE0, 0xC0, 0x40),
+            CloudTone::Error => egui::Color32::LIGHT_RED,
+        };
+        ui.colored_label(color, text);
+        if let Some(error) = self.config_error.as_deref() {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
     }
@@ -1756,10 +1883,41 @@ mod tests {
                 live_item: None,
                 #[cfg(feature = "live")]
                 capture: CaptureController::new("", "", PathBuf::new()),
+                cloud: CloudController::new(PathBuf::new(), ServerId::Asia),
+                cloud_config: CloudConfig::default(),
+                config: Config::default(),
+                config_path: None,
+                config_error: None,
+                cloud_password_visible: false,
+                cloud_status: crate::cloud::CloudStatus::default(),
             }
         };
         app.refresh();
         app
+    }
+
+    #[test]
+    fn cloud_toggle_and_password_drive_the_status_line() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        assert_eq!(app.cloud_status.line().1, CloudTone::Off);
+
+        app.cloud_config.enabled = true;
+        app.cloud_config.password.clear();
+        app.config_path = None;
+        app.cloud_config_changed();
+        assert_eq!(app.cloud_status.line().1, CloudTone::Warn);
+        assert!(
+            app.config_error
+                .as_deref()
+                .is_some_and(|error| error.contains("no config path")),
+            "saving without a path is reported instead of silently dropped"
+        );
+        assert!(
+            app.cloud.is_worker_stopped(),
+            "a blank password must not spawn a sync worker"
+        );
     }
 
     #[test]

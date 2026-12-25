@@ -10,6 +10,9 @@
 mod app;
 
 #[cfg(feature = "ui")]
+mod cloud;
+
+#[cfg(feature = "ui")]
 mod icons;
 
 #[cfg(feature = "ui")]

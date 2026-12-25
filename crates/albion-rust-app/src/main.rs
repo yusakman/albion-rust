@@ -1384,6 +1384,7 @@ fn run_ui(config: &Config, db: Option<&Path>, poll_seconds: u64) -> anyhow::Resu
         Some(path) => path.to_path_buf(),
         None => paths::default_db_path().context("determine database path")?,
     };
+    let config_path = paths::default_config_path();
     albion_rust_ui::run(albion_rust_ui::UiOptions {
         db_path: path,
         poll_interval: Duration::from_secs(poll_seconds.max(1)),
@@ -1391,6 +1392,8 @@ fn run_ui(config: &Config, db: Option<&Path>, poll_seconds: u64) -> anyhow::Resu
         filter: config.capture.filter.clone(),
         icons: config.ui.icons,
         names: config.ui.names,
+        config: config.clone(),
+        config_path,
     })
     .map_err(|error| anyhow::anyhow!("desktop view failed: {error}"))
 }
