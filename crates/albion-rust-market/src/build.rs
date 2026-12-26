@@ -9,7 +9,7 @@ use albion_rust_store::{AodpPriceRecord, Store, StoreError};
 use thiserror::Error;
 
 use crate::board::{Board, BoardSource, CityQuote};
-use crate::source::{local_quotes, quotes_from_cached, stale_cities};
+use crate::source::{local_quotes_detailed, quotes_from_cached, stale_cities};
 
 /// Errors from [`build_board`].
 #[derive(Debug, Error)]
@@ -96,20 +96,32 @@ pub fn build_board_with_store(
     let mut warning = None;
     let mut aodp_quotes = fetch_aodp(store, query, &aodp_id, now, &mut warning);
 
+    let mut local_skipped = 0usize;
+    let mut local_newest_skipped_at = None;
     let local = if query.source != PriceSource::Aodp {
         let min_observed_at = (query.max_local_age > Duration::ZERO)
             .then(|| now - query.max_local_age.as_millis() as i64);
-        local_quotes(
+        let detailed = local_quotes_detailed(
             store,
             base_id,
             query.quality_level,
             enchantment_level,
             &query.cities,
             min_observed_at,
-        )?
+        )?;
+        local_skipped = detailed.skipped_stale;
+        local_newest_skipped_at = detailed.newest_skipped_at;
+        detailed.quotes
     } else {
         Vec::new()
     };
+    if local_skipped > 0 && local.is_empty() {
+        warning = Some(format!(
+            "all local rows are older than the {} window (newest {} ago); showing no local prices",
+            crate::short_age(query.max_local_age.as_secs() as i64),
+            crate::freshness(local_newest_skipped_at, now).label,
+        ));
+    }
 
     let mut board = make_board(
         query,
@@ -528,10 +540,10 @@ mod tests {
         assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(95));
     }
 
-    /// The default window keeps every location the price checker shows, even
-    /// when the oldest observation is well past the old 12h cutoff.
+    /// The default window is a day, not zero: a capture older than that is
+    /// stale and the board says so instead of presenting it as live.
     #[test]
-    fn default_local_window_keeps_old_observations() {
+    fn default_local_window_drops_day_old_observations_with_a_warning() {
         let mut store = Store::open_in_memory().expect("open");
         store
             .insert_observations(
@@ -551,8 +563,79 @@ mod tests {
         query.max_local_age = crate::DEFAULT_MAX_LOCAL_AGE;
         let built = build_board_with_store(&store, &query, 100_000 + 30 * 24 * 60 * 60 * 1000)
             .expect("build");
+        assert!(
+            built.board.quotes.is_empty(),
+            "day-old captures must not be presented as a live quote"
+        );
+        let warning = built.warning.expect("stale local data must be reported");
+        assert!(
+            warning.contains("older than") && warning.contains("30d"),
+            "warning must name the age that was dropped: {warning}"
+        );
+
+        // Inside the window the same row is still shown.
+        let built =
+            build_board_with_store(&store, &query, 100_000 + 60 * 60 * 1000).expect("build");
         assert_eq!(built.board.quotes.len(), 1);
         assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(91));
+    }
+
+    /// Zero disables the cap entirely for callers that want every location.
+    #[test]
+    fn zero_local_window_keeps_everything() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(
+                &[Observation::MarketOrders(MarketOrdersObservation {
+                    source: AuctionSource::Offers,
+                    server_id: None,
+                    location_id: "4002".to_string(),
+                    context: None,
+                    snapshot_hash: "old".to_string(),
+                    orders: vec![order(1, "4002", "offer", 910_000)],
+                })],
+                100_000,
+            )
+            .unwrap();
+        let mut query = local_query("T4_SOUL", 0, 0);
+        query.max_local_age = Duration::ZERO;
+        let built = build_board_with_store(&store, &query, 100_000 + 30 * 24 * 60 * 60 * 1000)
+            .expect("build");
+        assert_eq!(built.board.quotes.len(), 1);
+        assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(91));
+    }
+
+    /// A repeated identical snapshot advances `last_seen_at`, so an order that
+    /// is still listed stays inside the default window and its board quote
+    /// carries the fresh timestamp.
+    #[test]
+    fn reobserved_snapshot_stays_inside_the_default_window() {
+        let mut store = Store::open_in_memory().expect("open");
+        let observation = Observation::MarketOrders(MarketOrdersObservation {
+            source: AuctionSource::Offers,
+            server_id: None,
+            location_id: "4002".to_string(),
+            context: None,
+            snapshot_hash: "same".to_string(),
+            orders: vec![order(1, "4002", "offer", 910_000)],
+        });
+        store
+            .insert_observations(std::slice::from_ref(&observation), 100_000)
+            .unwrap();
+        let now = 100_000 + 2 * 24 * 60 * 60 * 1000;
+        store
+            .insert_observations(&[observation], now - 5_000)
+            .unwrap();
+
+        let built =
+            build_board_with_store(&store, &local_query("T4_SOUL", 0, 0), now).expect("build");
+        assert_eq!(built.board.quotes.len(), 1);
+        assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(91));
+        assert_eq!(
+            built.board.quotes[0].quote.cheapest_ask_at,
+            Some(now - 5_000)
+        );
+        assert!(built.warning.is_none());
     }
 
     /// A fresh local capture must beat a cached AODP row whose own date is

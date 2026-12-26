@@ -15,8 +15,10 @@ use albion_rust_core::ServerId;
 use albion_rust_core::clock::unix_millis;
 use albion_rust_core::config::{CloudConfig, Config};
 use albion_rust_market::{
-    Board, BoardQuery, PriceRow, PriceSource, TaxConfig, build_board_with_store, city_or_raw,
-    format_share_with, merge_aodp, price_check, quality_name,
+    AgeBucket, Board, BoardQuery, FreshnessDivergence, PriceRow, PriceSource, TaxConfig,
+    adopt_price_check_freshness, build_board_with_store, city_or_raw, format_share_with, freshness,
+    merge_aodp, price_check, quality_name, report_board_against_live,
+    report_price_check_against_live, short_age,
 };
 
 use albion_rust_store::{Favorite, Store, StoredOrder};
@@ -165,6 +167,8 @@ struct BestResult {
     item: String,
     /// `data_version` the local store had when the board was built.
     local_version: i64,
+    /// Board scopes whose freshness is older than the Live snapshot's.
+    freshness: Vec<FreshnessDivergence>,
 }
 
 type FetchResult = Result<BestResult, String>;
@@ -195,6 +199,9 @@ struct BestPanel {
     signature: String,
     last_auto: Option<Instant>,
     local_version: Option<i64>,
+    /// Board scopes whose freshness is older than the Live snapshot's
+    /// (persistent banner until the next board build clears it).
+    freshness: Vec<FreshnessDivergence>,
 }
 
 impl BestPanel {
@@ -221,6 +228,7 @@ impl BestPanel {
             signature: String::new(),
             last_auto: None,
             local_version: None,
+            freshness: Vec::new(),
         }
     }
 
@@ -276,6 +284,7 @@ enum PriceSort {
     Enchant,
     Sell,
     Buy,
+    Age,
 }
 
 impl PriceSort {
@@ -287,6 +296,7 @@ impl PriceSort {
             Self::Enchant => "EN",
             Self::Sell => "SELL ORDER",
             Self::Buy => "BUY ORDER",
+            Self::Age => "AGE",
         }
     }
 }
@@ -295,8 +305,10 @@ impl PriceSort {
 #[derive(Debug, Clone)]
 struct FavoriteView {
     favorite: Favorite,
-    best_sell: Option<(String, i64)>,
-    best_buy: Option<(String, i64)>,
+    best_sell: Option<(String, i64, Option<i64>)>,
+    best_buy: Option<(String, i64, Option<i64>)>,
+    /// Newest freshness timestamp across the favorite's price rows.
+    seen_at: Option<i64>,
 }
 
 /// Price-checker state: the search filters, the selected item and its per-city
@@ -316,6 +328,9 @@ struct PricePanel {
     favorites: Vec<FavoriteView>,
     /// Off by default: local + cloud-pulled rows only.
     uses_aodp: bool,
+    /// Scopes where the selected item's Price Checker rows are older than the
+    /// Live snapshot (persistent banner until the next refresh clears it).
+    freshness: Vec<FreshnessDivergence>,
 }
 
 impl PricePanel {
@@ -332,6 +347,7 @@ impl PricePanel {
             descending: false,
             favorites: Vec::new(),
             uses_aodp: false,
+            freshness: Vec::new(),
         }
     }
 }
@@ -822,6 +838,39 @@ impl App {
             Some(item) => self.price_rows(store, item, self.price.quality, self.price.enchant),
             None => Vec::new(),
         };
+        // Cross-check the Price Checker against the Live snapshot for the same
+        // item scope. On divergence, adopt the newest timestamp so the tab
+        // never presents a fresh price as day-old, warn once per scope, and
+        // keep the list for the persistent banner + diagnostics.
+        self.price.freshness = match self.price.selected.as_deref() {
+            Some(item) => match report_price_check_against_live(
+                store,
+                item,
+                self.location_filter.as_deref(),
+                &self.price.rows,
+            ) {
+                Ok(divergences) => {
+                    adopt_price_check_freshness(&mut self.price.rows, &divergences);
+                    for divergence in &divergences {
+                        tracing::warn!(
+                            item = %divergence.scope.item_type_id,
+                            location = %divergence.scope.location,
+                            side = divergence.scope.side.auction_type(),
+                            live_at = divergence.newest_at.unwrap_or(0),
+                            tab_at = divergence.tab_at.unwrap_or(0),
+                            lag_ms = divergence.lag_ms,
+                            "Price Checker freshness is behind Live; adopting the newest timestamp"
+                        );
+                    }
+                    divergences
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not compare Price Checker freshness with Live");
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
 
         let favorites = match store.favorites() {
             Ok(favorites) => favorites,
@@ -841,16 +890,28 @@ impl App {
                 );
                 let best_sell = rows
                     .iter()
-                    .filter_map(|row| row.sell_price.map(|price| (row.city.clone(), price)))
-                    .min_by_key(|(_, price)| *price);
+                    .filter_map(|row| {
+                        row.sell_price
+                            .map(|price| (row.city.clone(), price, row.sell_at))
+                    })
+                    .min_by_key(|(_, price, _)| *price);
                 let best_buy = rows
                     .iter()
-                    .filter_map(|row| row.buy_price.map(|price| (row.city.clone(), price)))
-                    .max_by_key(|(_, price)| *price);
+                    .filter_map(|row| {
+                        row.buy_price
+                            .map(|price| (row.city.clone(), price, row.buy_at))
+                    })
+                    .max_by_key(|(_, price, _)| *price);
+                let seen_at = rows
+                    .iter()
+                    .flat_map(|row| [row.sell_at, row.buy_at])
+                    .flatten()
+                    .max();
                 FavoriteView {
                     favorite,
                     best_sell,
                     best_buy,
+                    seen_at,
                 }
             })
             .collect();
@@ -1058,10 +1119,24 @@ impl App {
             }
         };
         let cloud = format!(
-            "{} (worker_running={}, passes={})",
+            "{} (worker_running={}, passes={}, pending={} (o{} h{} g{}), stalled_passes={}, last_error_kind={}, last_error_step={}, last_success_at={}, last_pushed_at={})",
             self.cloud_status.line().0,
             self.cloud_status.worker_running,
-            self.cloud_status.passes
+            self.cloud_status.passes,
+            self.cloud_status.pending.total(),
+            self.cloud_status.pending.orders,
+            self.cloud_status.pending.histories,
+            self.cloud_status.pending.gold,
+            self.cloud_status.stalled_passes,
+            self.cloud_status
+                .last_error_kind
+                .map_or("none", |kind| kind.label()),
+            self.cloud_status
+                .last_error_step
+                .as_deref()
+                .unwrap_or("none"),
+            self.cloud_status.last_success_at.unwrap_or(0),
+            self.cloud_status.last_pushed_at.unwrap_or(0),
         );
         let last_error = self
             .error
@@ -1077,13 +1152,51 @@ impl App {
                     None
                 }
             });
+        let freshness = self.freshness_summary();
         albion_rust_core::logging::diagnostics(
             env!("CARGO_PKG_VERSION"),
             &self.db_path,
             capture.as_deref(),
             Some(&cloud),
+            Some(&freshness),
             last_error.as_deref(),
         )
+    }
+
+    /// The cross-tab freshness summary for diagnostics: one line per tab with
+    /// the number of scopes that were behind Live (and the first few scopes),
+    /// or `all tabs agree` when every tab carries the same newest timestamps.
+    fn freshness_summary(&self) -> String {
+        let now = unix_millis(std::time::SystemTime::now());
+        let price = &self.price.freshness;
+        let best = &self.best.freshness;
+        if price.is_empty() && best.is_empty() {
+            return "all tabs agree".to_string();
+        }
+        let describe = |tab: &str, divergences: &[FreshnessDivergence]| -> String {
+            let mut parts: Vec<String> = divergences
+                .iter()
+                .map(|divergence| divergence.summary(now))
+                .collect();
+            parts.sort();
+            if parts.len() > 4 {
+                parts.truncate(4);
+                parts.push(format!("+{} more", divergences.len() - 4));
+            }
+            format!(
+                "{tab}: {} scope(s) behind Live ({})",
+                divergences.len(),
+                parts.join("; ")
+            )
+        };
+        let mut lines = Vec::new();
+        if !price.is_empty() {
+            lines.push(describe("price_checker", price));
+        }
+        if !best.is_empty() {
+            lines.push(describe("best_board", best));
+        }
+        lines.join(" | ")
     }
 }
 
@@ -1458,6 +1571,18 @@ impl App {
             Ok(built) => {
                 self.best.warning = built.warning;
                 self.best.local_version = Some(built.local_version);
+                for divergence in &built.freshness {
+                    tracing::warn!(
+                        item = %divergence.scope.item_type_id,
+                        location = %divergence.scope.location,
+                        side = divergence.scope.side.auction_type(),
+                        live_at = divergence.newest_at.unwrap_or(0),
+                        tab_at = divergence.tab_at.unwrap_or(0),
+                        lag_ms = divergence.lag_ms,
+                        "Best Price freshness is behind Live"
+                    );
+                }
+                self.best.freshness = built.freshness;
                 self.best.board = Some(built.board);
                 self.best.error = None;
                 let current = self.best_signature();
@@ -1515,13 +1640,16 @@ impl App {
             let result = Store::open(&db_path)
                 .map_err(|error| error.to_string())
                 .and_then(|store| {
-                    build_board_with_store(&store, &query, now).map_err(|error| error.to_string())
-                })
-                .map(|built| BestResult {
-                    board: built.board,
-                    warning: built.warning,
-                    item,
-                    local_version,
+                    let built = build_board_with_store(&store, &query, now)
+                        .map_err(|error| error.to_string())?;
+                    let freshness = report_board_against_live(&store, &built.board);
+                    Ok(BestResult {
+                        board: built.board,
+                        warning: built.warning,
+                        item,
+                        local_version,
+                        freshness,
+                    })
                 });
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -1693,6 +1821,7 @@ impl App {
                     .color(egui::Color32::from_rgb(0xE0, 0xC0, 0x40)),
             );
         }
+        freshness_banner(ui, &self.best.freshness, "Best Price");
         if self.best.board.is_none() {
             if !self.best.loading {
                 ui.label(if self.best.item.trim().is_empty() {
@@ -1721,11 +1850,36 @@ impl App {
             }
         });
         ui.separator();
+        let now = unix_millis(std::time::SystemTime::now());
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let share = self.best.share_text();
                 ui.add(egui::Label::new(egui::RichText::new(&share).monospace()).selectable(true));
+            });
+        let Some(board) = self.best.board.as_ref() else {
+            return;
+        };
+        ui.separator();
+        ui.label(egui::RichText::new("Per-city freshness").strong());
+        egui::Grid::new("best_freshness")
+            .striped(true)
+            .num_columns(3)
+            .spacing([14.0, 4.0])
+            .min_col_width(60.0)
+            .show(ui, |ui| {
+                for header in ["CITY", "SELL AGE", "BUY AGE"] {
+                    ui.label(egui::RichText::new(header).strong());
+                }
+                ui.end_row();
+                for city in &board.quotes {
+                    ui.label(city.city.as_str());
+                    let sell = freshness(city.quote.cheapest_ask_at, now);
+                    ui.colored_label(age_color(sell.bucket), sell.label);
+                    let buy = freshness(city.quote.best_bid_at, now);
+                    ui.colored_label(age_color(buy.bucket), buy.label);
+                    ui.end_row();
+                }
             });
     }
 
@@ -1877,19 +2031,24 @@ impl App {
             });
             let sell = view.best_sell.as_ref().map_or_else(
                 || "-".to_string(),
-                |(city, price)| format!("{city} {}", silver_text(*price)),
+                |(city, price, _)| format!("{city} {}", silver_text(*price)),
             );
             let buy = view.best_buy.as_ref().map_or_else(
                 || "-".to_string(),
-                |(city, price)| format!("{city} {}", silver_text(*price)),
+                |(city, price, _)| format!("{city} {}", silver_text(*price)),
             );
-            ui.label(
-                egui::RichText::new(format!(
-                    "  sell {sell} \u{00b7} buy {buy} \u{00b7} {}",
-                    favorite_label(&favorite)
-                ))
-                .weak(),
-            );
+            let now = unix_millis(std::time::SystemTime::now());
+            let age = freshness(view.seen_at, now);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "  sell {sell} \u{00b7} buy {buy} \u{00b7} {}",
+                        favorite_label(&favorite)
+                    ))
+                    .weak(),
+                );
+                ui.colored_label(age_color(age.bucket), format!("AGE {}", age.label));
+            });
         }
         if let Some(favorite) = remove
             && let Some(store) = self.store.as_ref()
@@ -1943,15 +2102,17 @@ impl App {
             ui.label(egui::RichText::new(format!("{item} — city coverage")).strong());
             ui.label(egui::RichText::new(format!("{} row(s)", self.price.rows.len())).weak());
         });
+        freshness_banner(ui, &self.price.freshness, "Price Checker");
         ui.separator();
 
         let rows = self.sorted_price_rows();
+        let now = unix_millis(std::time::SystemTime::now());
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("price_rows")
                     .striped(true)
-                    .num_columns(9)
+                    .num_columns(10)
                     .spacing([14.0, 4.0])
                     .min_col_width(60.0)
                     .show(ui, |ui| {
@@ -1994,6 +2155,12 @@ impl App {
                             &mut self.price.descending,
                         );
                         ui.label(egui::RichText::new("AMOUNT").strong());
+                        sort_header(
+                            ui,
+                            PriceSort::Age,
+                            &mut self.price.sort,
+                            &mut self.price.descending,
+                        );
                         ui.end_row();
 
                         for row in &rows {
@@ -2013,6 +2180,16 @@ impl App {
                             ui.label(row.sell_amount.to_string());
                             ui.label(silver_opt(row.buy_price));
                             ui.label(row.buy_amount.to_string());
+                            let seen_at = row.sell_at.or(row.buy_at);
+                            let age = freshness(seen_at, now);
+                            ui.colored_label(age_color(age.bucket), age.label)
+                                .on_hover_text(match seen_at {
+                                    Some(at) => format!(
+                                        "newest observation: {}",
+                                        short_age((now - at).max(0) / 1000)
+                                    ),
+                                    None => "no observation timestamp".to_string(),
+                                });
                             ui.end_row();
                         }
                     });
@@ -2037,6 +2214,12 @@ impl App {
                     .buy_price
                     .unwrap_or(i64::MIN)
                     .cmp(&b.buy_price.unwrap_or(i64::MIN)),
+                PriceSort::Age => a
+                    .sell_at
+                    .into_iter()
+                    .chain(a.buy_at)
+                    .max()
+                    .cmp(&b.sell_at.into_iter().chain(b.buy_at).max()),
             };
             if descending {
                 ordering.reverse()
@@ -2225,7 +2408,7 @@ impl App {
                             }
                             ui.label(text(order.amount.to_string()));
                             ui.label(text(order.auction_type.clone()));
-                            let (age, color) = age_label(order.observed_at, now);
+                            let (age, color) = age_label(order.last_seen_at, now);
                             ui.colored_label(
                                 if cloud {
                                     color.gamma_multiply(0.6)
@@ -2360,36 +2543,52 @@ fn sort_header(ui: &mut egui::Ui, sort: PriceSort, active: &mut PriceSort, desce
     }
 }
 
-/// Compact duration for an already-elapsed number of seconds (`5s`, `2m`, `3h`, `4d`).
-fn short_age(seconds: i64) -> String {
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds < 3600 {
-        format!("{}m", seconds / 60)
-    } else if seconds < 86_400 {
-        format!("{}h", seconds / 3600)
-    } else {
-        format!("{}d", seconds / 86_400)
-    }
-}
-
 /// Amber used for "running but no data yet" states.
 fn waiting_color() -> egui::Color32 {
     egui::Color32::from_rgb(0xE0, 0xC0, 0x40)
 }
 
-/// Human-readable age plus a freshness color for an `observed_at` timestamp.
-fn age_label(observed_at: i64, now: i64) -> (String, egui::Color32) {
-    let seconds = (now - observed_at).max(0) / 1000;
-    let text = short_age(seconds);
-    let color = if seconds < 60 {
-        egui::Color32::LIGHT_GREEN
-    } else if seconds < 3600 {
-        waiting_color()
-    } else {
-        egui::Color32::GRAY
-    };
-    (text, color)
+/// Persistent freshness banner for a tab whose data is older than the Live
+/// snapshot for the active scope. Renders nothing when every tab agrees.
+fn freshness_banner(ui: &mut egui::Ui, divergences: &[FreshnessDivergence], tab: &str) {
+    if divergences.is_empty() {
+        return;
+    }
+    let now = unix_millis(std::time::SystemTime::now());
+    let summary = divergences
+        .iter()
+        .map(|divergence| divergence.summary(now))
+        .collect::<Vec<_>>()
+        .join("; ");
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(
+            waiting_color(),
+            format!(
+                "{tab} freshness is behind Live and was updated to the newest timestamp \
+                 ({} scope(s)): {summary}",
+                divergences.len()
+            ),
+        );
+    });
+}
+
+/// Colour for a freshness bucket: the same three tiers everywhere (Live's AGE
+/// column, Price Checker rows and the Best board).
+fn age_color(bucket: AgeBucket) -> egui::Color32 {
+    match bucket {
+        AgeBucket::Fresh => egui::Color32::LIGHT_GREEN,
+        AgeBucket::Recent => waiting_color(),
+        AgeBucket::Stale | AgeBucket::Unknown => egui::Color32::GRAY,
+    }
+}
+
+/// Human-readable age plus a freshness color for a freshness timestamp
+/// (`last_seen_at` or an AODP date). Delegates to the shared
+/// [`albion_rust_market::freshness`] helper so every tab prints the same label
+/// and colour for the same timestamp.
+fn age_label(at: i64, now: i64) -> (String, egui::Color32) {
+    let age = freshness(Some(at), now);
+    (age.label, age_color(age.bucket))
 }
 
 #[cfg(test)]
@@ -2414,6 +2613,64 @@ mod tests {
         assert_eq!(age_label(now - 120_000, now).0, "2m");
         assert_eq!(age_label(now - 7_200_000, now).0, "2h");
         assert_eq!(age_label(now - 172_800_000, now).0, "2d");
+
+        // Every stale row is grey, matching the shared freshness bucket.
+        assert_eq!(
+            age_label(now - 172_800_000, now).1,
+            age_color(AgeBucket::Stale)
+        );
+    }
+
+    /// Price Checker rows and Live both report freshness from `last_seen_at`,
+    /// so a row re-observed a minute ago reads `1m` on every tab instead of a
+    /// day old because its first capture was yesterday.
+    #[test]
+    fn price_checker_age_matches_live_age_for_the_same_scope() {
+        let now = 10_000_000i64;
+        let mut store = Store::open_in_memory().expect("open");
+        let snapshot = |hash: &str| {
+            albion_rust_albion::Observation::MarketOrders(
+                albion_rust_albion::MarketOrdersObservation {
+                    source: albion_rust_albion::AuctionSource::Offers,
+                    server_id: None,
+                    location_id: "0007".to_string(),
+                    context: None,
+                    snapshot_hash: hash.to_string(),
+                    orders: vec![albion_rust_albion::MarketOrder {
+                        id: 1,
+                        item_type_id: "T4_SOUL".to_string(),
+                        location_id: Some("0007".to_string()),
+                        quality_level: Some(1),
+                        enchantment_level: Some(0),
+                        unit_price_silver: 910_000,
+                        amount: 5,
+                        auction_type: "offer".to_string(),
+                        ..Default::default()
+                    }],
+                },
+            )
+        };
+        // Captured two days ago, re-observed one minute ago.
+        store
+            .insert_observations(&[snapshot("old")], now - 2 * 86_400_000)
+            .unwrap();
+        store
+            .insert_observations(&[snapshot("old")], now - 60_000)
+            .unwrap();
+
+        let live_age = age_label(
+            store.latest_orders("T4_SOUL", None).unwrap()[0].last_seen_at,
+            now,
+        );
+        let rows = price_check(&store, "T4_SOUL", Some(1), Some(0)).unwrap();
+        assert_eq!(rows.len(), 1);
+        let checker_age = freshness(rows[0].sell_at, now);
+        assert_eq!(
+            checker_age.label, live_age.0,
+            "Price Checker must show the same age as Live"
+        );
+        assert_eq!(checker_age.label, "1m");
+        assert_eq!(age_color(checker_age.bucket), live_age.1);
     }
 
     fn test_app(store: Store, ctx: &egui::Context) -> App {
@@ -2891,5 +3148,141 @@ mod tests {
     fn aodp_quality_fan_out_matches_the_picker() {
         assert_eq!(aodp_qualities(Some(3)), vec![3]);
         assert_eq!(aodp_qualities(None), vec![1, 2, 3, 4, 5]);
+    }
+
+    /// Phase 2: with two identical snapshots (the second fresh), Live, Price
+    /// Checker and the Best board all report the same newest timestamp, so no
+    /// divergence is flagged and the diagnostics bundle says so.
+    #[test]
+    fn cross_tab_freshness_agrees_after_an_identical_refresh() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        let now = 1_700_000_000_000i64;
+        let snapshot = |hash: &str| {
+            albion_rust_albion::Observation::MarketOrders(
+                albion_rust_albion::MarketOrdersObservation {
+                    source: albion_rust_albion::AuctionSource::Offers,
+                    server_id: Some(ServerId::Asia),
+                    location_id: "0007".to_string(),
+                    context: None,
+                    snapshot_hash: hash.to_string(),
+                    orders: vec![albion_rust_albion::MarketOrder {
+                        id: 1,
+                        item_type_id: "T4_SOUL".to_string(),
+                        location_id: Some("0007".to_string()),
+                        quality_level: Some(1),
+                        enchantment_level: Some(0),
+                        unit_price_silver: 910_000,
+                        amount: 5,
+                        auction_type: "offer".to_string(),
+                        ..Default::default()
+                    }],
+                },
+            )
+        };
+        let store = app.store.as_mut().expect("store");
+        store
+            .insert_observations(&[snapshot("old")], now - 86_400_000)
+            .expect("old snapshot");
+        store
+            .insert_observations(&[snapshot("old")], now - 60_000)
+            .expect("fresh identical snapshot");
+
+        app.price.selected = Some("T4_SOUL".to_string());
+        app.dirty = true;
+        app.refresh();
+        assert!(
+            app.price.freshness.is_empty(),
+            "Price Checker reads the same newest slice as Live: {:?}",
+            app.price.freshness
+        );
+        let live_at = app.orders[0].last_seen_at;
+        assert_eq!(app.price.rows[0].sell_at, Some(live_at));
+
+        let diagnostics = app.diagnostics();
+        assert!(
+            diagnostics.contains("freshness: all tabs agree"),
+            "diagnostics carries the freshness summary: {diagnostics}"
+        );
+    }
+
+    /// Phase 2: a stale Price Checker row (say a cloud pull that never got the
+    /// newer local capture) is flagged against Live and adopted to the newest
+    /// timestamp on the next refresh.
+    #[test]
+    fn divergent_price_checker_row_is_flagged_and_adopted() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        let observed_at = 1_700_000_000_000i64;
+        app.store
+            .as_mut()
+            .expect("store")
+            .insert_observations(
+                &[albion_rust_albion::Observation::MarketOrders(
+                    albion_rust_albion::MarketOrdersObservation {
+                        source: albion_rust_albion::AuctionSource::Offers,
+                        server_id: Some(ServerId::Asia),
+                        location_id: "0007".to_string(),
+                        context: None,
+                        snapshot_hash: "fresh".to_string(),
+                        orders: vec![albion_rust_albion::MarketOrder {
+                            id: 1,
+                            item_type_id: "T4_SOUL".to_string(),
+                            location_id: Some("0007".to_string()),
+                            quality_level: Some(1),
+                            enchantment_level: Some(0),
+                            unit_price_silver: 910_000,
+                            amount: 5,
+                            auction_type: "offer".to_string(),
+                            ..Default::default()
+                        }],
+                    },
+                )],
+                observed_at,
+            )
+            .expect("insert");
+
+        // Simulate a tab holding an older timestamp for the same scope.
+        let mut stale_rows = vec![PriceRow {
+            item_type_id: "T4_SOUL".to_string(),
+            location_id: "0007".to_string(),
+            city: "Thetford".to_string(),
+            quality_level: 1,
+            enchantment_level: 0,
+            sell_price: Some(91),
+            sell_amount: 5,
+            sell_at: Some(observed_at - 3_600_000),
+            buy_price: None,
+            buy_amount: 0,
+            buy_at: None,
+        }];
+        let divergences = albion_rust_market::report_price_check_against_live(
+            app.store.as_ref().expect("store"),
+            "T4_SOUL",
+            None,
+            &stale_rows,
+        )
+        .expect("report");
+        assert_eq!(divergences.len(), 1);
+        assert!(
+            divergences[0].lag_ms >= 3_600_000,
+            "an hour-old row must show the lag: {divergences:?}"
+        );
+
+        app.price.selected = Some("T4_SOUL".to_string());
+        app.price.rows = std::mem::take(&mut stale_rows);
+        // Same as the refresh path: adopt newest + keep the divergences for
+        // the banner and diagnostics.
+        app.store
+            .as_ref()
+            .expect("store")
+            .latest_orders("T4_SOUL", None)
+            .expect("live");
+        let adopted =
+            albion_rust_market::adopt_price_check_freshness(&mut app.price.rows, &divergences);
+        assert_eq!(adopted, 1);
+        assert_eq!(app.price.rows[0].sell_at, Some(observed_at));
     }
 }

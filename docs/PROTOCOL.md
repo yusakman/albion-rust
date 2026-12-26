@@ -181,6 +181,37 @@ session): 11,268 / 11,298 frames decoded, `failed_frames=30`, 0 encrypted.
   request/response snapshots). The request only primes the query; no location or
   message-id pairing is required.
 
+### Freshness and the source collision rule (schema 6)
+
+Market order responses are snapshots: the same listing reappears in every
+subsequent capture of that market. The store therefore separates **capture
+time** from **freshness**:
+
+- **`observed_at`** is when a row was first captured and is never rewritten.
+- **`last_seen_at`** is the newest time that same row was seen again. It is
+  backfilled from `observed_at` on upgrade, and `insert_observations` upserts
+  on `(server_id, snapshot_hash, order_id)` with
+  `last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`. Replaying the same
+  snapshot is idempotent in row count but advances freshness; any write that
+  touches an order row bumps `orders_revision`, which is what the view polls.
+- **One latest-orders slice.** `latest_orders*` all share one window function:
+  `DENSE_RANK` partitioned by `(item, location, side, quality, enchantment)`
+  — **not** by `source` and not by `server_id` — ordered by
+  `last_seen_at DESC`, local before `cloud%` on a tie, then `observed_at DESC`.
+  A local capture and a cloud row (see `docs/DEVIATIONS.md` "Shared cloud
+  sync") for the same slice are the same slice, so the newest observation wins
+  and the older cloud row is never shown beside a newer local capture. Live,
+  Price Checker and the Best local leg all read through this rule.
+- **Cross-tab contract.** `albion_rust_market::freshness_report()` compares
+  the newest `last_seen_at` per `(canonical city, item, side)` across Live,
+  Price Checker and the Best board; on divergence the newest timestamp wins,
+  a `warn!` logs `item`/`location`/`side`/`live_at`/`tab_at`/`lag_ms`, and the
+  Price Checker / Best Price tabs show a persistent amber banner naming the
+  lagging scope and its age delta until the next refresh.
+
+Capture's `LocationId:null` attribution (session location) is unchanged; this
+rule only decides which stored row a slice resolves to after attribution.
+
 ## 8. Upload queue and PoW (M4)
 
 `albion-rust-upload` ports the MIT `client/uploader_http_pow.go` handshake.

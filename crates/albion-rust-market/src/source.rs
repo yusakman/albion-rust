@@ -79,18 +79,31 @@ pub fn quotes_from_cached(records: &[AodpPriceRecord], cities: &[String]) -> Vec
 /// rows fold into one city quote taking the cheaper ask and the higher bid and
 /// keeping the first raw location id for reference.
 ///
-/// `min_observed_at` drops observations older than that cutoff (unix millis):
-/// capture keeps the first `observed_at` of a repeated snapshot, so a delisted
-/// order would otherwise stay the cheapest forever. Pass `None` to keep
-/// everything.
-pub fn local_quotes(
+/// Local quotes, plus how many rows were dropped for being older than the
+/// `min_observed_at` cutoff so a caller can report the age it saw rather than
+/// silently showing an empty board.
+#[derive(Debug, Clone, Default)]
+pub struct LocalQuotes {
+    pub quotes: Vec<CityQuote>,
+    /// Rows (not cities) older than the cutoff that were skipped.
+    pub skipped_stale: usize,
+    /// Newest `last_seen_at` among the skipped rows, so the caller can say how
+    /// old the data it is hiding actually was.
+    pub newest_skipped_at: Option<i64>,
+}
+
+/// `min_observed_at` drops rows whose `last_seen_at` is older than that cutoff
+/// (unix millis). Freshness is `last_seen_at`, which a repeated identical
+/// snapshot advances, so a still-listed order stays inside the window while a
+/// delisted one ages out. Pass `None` to keep everything.
+pub fn local_quotes_detailed(
     store: &Store,
     item_type_id: &str,
     quality_level: i64,
     enchantment_level: i64,
     cities: &[String],
     min_observed_at: Option<i64>,
-) -> Result<Vec<CityQuote>, StoreError> {
+) -> Result<LocalQuotes, StoreError> {
     use std::collections::BTreeMap;
 
     #[derive(Default)]
@@ -102,8 +115,12 @@ pub fn local_quotes(
 
     let orders = store.latest_orders_scoped(item_type_id, quality_level, enchantment_level)?;
     let mut by_city: BTreeMap<String, Sides> = BTreeMap::new();
+    let mut skipped_stale = 0usize;
+    let mut newest_skipped_at = None;
     for order in orders {
-        if min_observed_at.is_some_and(|cutoff| order.observed_at < cutoff) {
+        if min_observed_at.is_some_and(|cutoff| order.last_seen_at < cutoff) {
+            skipped_stale += 1;
+            newest_skipped_at = newest_skipped_at.max(Some(order.last_seen_at));
             continue;
         }
         let city = canonical_location(&order.location_id);
@@ -121,16 +138,16 @@ pub fn local_quotes(
         }
         match order.auction_type.as_str() {
             "offer" if sides.ask.is_none_or(|(price, _)| silver < price) => {
-                sides.ask = Some((silver, order.observed_at));
+                sides.ask = Some((silver, order.last_seen_at));
             }
             "request" if sides.bid.is_none_or(|(price, _)| silver > price) => {
-                sides.bid = Some((silver, order.observed_at));
+                sides.bid = Some((silver, order.last_seen_at));
             }
             _ => {}
         }
     }
 
-    Ok(by_city
+    let quotes = by_city
         .into_iter()
         .map(|(city, sides)| CityQuote {
             city,
@@ -142,7 +159,35 @@ pub fn local_quotes(
                 cheapest_ask_at: sides.ask.map(|(_, at)| at),
             },
         })
-        .collect())
+        .collect();
+    Ok(LocalQuotes {
+        quotes,
+        skipped_stale,
+        newest_skipped_at,
+    })
+}
+
+/// Aggregate local observations into per-city quotes.
+///
+/// Thin wrapper over [`local_quotes_detailed`] for callers that only want the
+/// quotes; use the detailed form when the age of dropped rows matters.
+pub fn local_quotes(
+    store: &Store,
+    item_type_id: &str,
+    quality_level: i64,
+    enchantment_level: i64,
+    cities: &[String],
+    min_observed_at: Option<i64>,
+) -> Result<Vec<CityQuote>, StoreError> {
+    Ok(local_quotes_detailed(
+        store,
+        item_type_id,
+        quality_level,
+        enchantment_level,
+        cities,
+        min_observed_at,
+    )?
+    .quotes)
 }
 
 /// True when a local capture exists for `city` that is newer than the quote

@@ -291,13 +291,15 @@ pub fn init(verbose: bool) {
 }
 
 /// Render the diagnostic bundle the partner can paste into chat: version, db
-/// path, capture counters, cloud status, last error, and the recent log lines.
+/// path, capture counters, cloud status, freshness summary, last error, and
+/// the recent log lines.
 #[must_use]
 pub fn diagnostics(
     version: &str,
     db_path: &Path,
     capture: Option<&str>,
     cloud: Option<&str>,
+    freshness: Option<&str>,
     last_error: Option<&str>,
 ) -> String {
     let mut out = String::new();
@@ -315,6 +317,9 @@ pub fn diagnostics(
     }
     if let Some(cloud) = cloud {
         let _ = writeln!(out, "cloud: {cloud}");
+    }
+    if let Some(freshness) = freshness {
+        let _ = writeln!(out, "freshness: {freshness}");
     }
     if let Some(error) = last_error {
         let _ = writeln!(out, "last error: {error}");
@@ -363,11 +368,13 @@ mod tests {
             Path::new("/tmp/db.sqlite"),
             Some("packets 3"),
             Some("off"),
+            Some("all tabs agree"),
             Some("boom"),
         );
         assert!(bundle.contains("albion-rust 0.1.0"));
         assert!(bundle.contains("/tmp/db.sqlite"));
         assert!(bundle.contains("probe-line"));
+        assert!(bundle.contains("freshness: all tabs agree"));
         assert!(bundle.contains("last error: boom"));
     }
 }

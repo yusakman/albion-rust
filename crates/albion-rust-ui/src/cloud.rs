@@ -14,15 +14,21 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use albion_rust_cloud::{
-    Gate, GateState, SyncConfig, SyncOutcome, SyncWorker, WorkerStatus, sync_once,
+    Gate, GateState, STALL_WARN_PASSES, SyncConfig, SyncErrorKind, SyncOutcome, SyncWorker,
+    WorkerStatus, sync_once,
 };
 use albion_rust_core::ServerId;
 use albion_rust_core::config::CloudConfig;
+use albion_rust_store::CloudPending;
 
 /// Retry/backstop interval for the background worker.
 const IDLE_TICK: Duration = Duration::from_secs(60);
 /// Request timeout for a sync pass.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long "last successful sync Xs ago" may be before the status tone
+/// escalates from Ok to Warn. The worker retries on a 60 s tick, so this is a
+/// few missed ticks.
+const STALE_SYNC: Duration = Duration::from_secs(300);
 
 type ManualResult = Result<SyncOutcome, String>;
 
@@ -50,9 +56,23 @@ pub struct CloudStatus {
     pub gate: Option<GateState>,
     pub last_outcome: Option<SyncOutcome>,
     pub last_error: Option<String>,
+    /// Classification and failing step of `last_error`, when available.
+    pub last_error_kind: Option<SyncErrorKind>,
+    pub last_error_step: Option<String>,
     pub manual_in_flight: bool,
     pub manual_result: Option<String>,
     pub passes: u64,
+    /// Local rows newer than the push watermark after the last pass.
+    pub pending: CloudPending,
+    /// Unix millis of the last pass that finished successfully.
+    pub last_success_at: Option<i64>,
+    /// Unix millis of the last pass that actually pushed rows.
+    pub last_pushed_at: Option<i64>,
+    /// Consecutive passes that saw pending rows but pushed none.
+    pub stalled_passes: u32,
+    /// Current unix millis when the snapshot was built, used for the "Xs ago"
+    /// labels so the status line is testable with a frozen clock.
+    pub now: i64,
 }
 
 impl CloudStatus {
@@ -78,18 +98,28 @@ impl CloudStatus {
             );
         }
         if let Some(error) = self.last_error.as_deref() {
+            let kind = self
+                .last_error_kind
+                .map_or(String::new(), |kind| format!("[{}] ", kind.label()));
+            let step = self
+                .last_error_step
+                .as_deref()
+                .map_or(String::new(), |step| format!(" ({step})"));
             if let Some(outcome) = self.last_outcome {
                 let stats = outcome.stats;
                 return (
                     format!(
-                        "Shared cloud: {error} — last good pass pushed {} · pulled {}",
+                        "Shared cloud: {kind}{error}{step} — last good pass pushed {} · pulled {}",
                         stats.pushed(),
                         stats.pulled()
                     ),
                     CloudTone::Error,
                 );
             }
-            return (format!("Shared cloud: {error}"), CloudTone::Error);
+            return (
+                format!("Shared cloud: {kind}{error}{step}"),
+                CloudTone::Error,
+            );
         }
         if let Some(result) = self.manual_result.as_deref() {
             let rejected = result.contains("wrong password") || result.contains("revoked");
@@ -113,27 +143,61 @@ impl CloudStatus {
             );
         };
         let stats = outcome.stats;
-        let now = albion_rust_core::clock::unix_millis(std::time::SystemTime::now());
-        let since = if outcome.finished_at > 0 {
-            format_since(((now - outcome.finished_at).max(0) / 1000) as u64)
-        } else {
-            "just now".to_string()
-        };
-        (
+        let since = self
+            .last_success_at
+            .or_else(|| (outcome.finished_at > 0).then_some(outcome.finished_at))
+            .map_or_else(
+                || "just now".to_string(),
+                |at| format_since(((self.now - at).max(0) / 1000) as u64),
+            );
+        let pushed_at = self.last_pushed_at.map_or_else(
+            || "never".to_string(),
+            |at| format_since(((self.now - at).max(0) / 1000) as u64) + " ago",
+        );
+        let pending = self.pending;
+        let pending_text = if pending.total() > 0 {
             format!(
-                "Shared cloud: synced {} ago — pushed {} (o{} h{} g{}) · pulled {} (o{} h{} g{})",
-                since,
-                stats.pushed(),
-                stats.pushed_orders,
-                stats.pushed_histories,
-                stats.pushed_gold,
-                stats.pulled(),
-                stats.pulled_orders,
-                stats.pulled_histories,
-                stats.pulled_gold,
-            ),
-            CloudTone::Ok,
-        )
+                " · pending {} (o{} h{} g{})",
+                pending.total(),
+                pending.orders,
+                pending.histories,
+                pending.gold
+            )
+        } else {
+            " · pending 0".to_string()
+        };
+        let stalled = self.stalled_passes >= STALL_WARN_PASSES;
+        let stale = self
+            .last_success_at
+            .is_some_and(|at| self.now - at >= STALE_SYNC.as_millis() as i64);
+        let tone = if stalled || stale {
+            CloudTone::Error
+        } else if pending.total() > 0 {
+            CloudTone::Warn
+        } else {
+            CloudTone::Ok
+        };
+        let mut line = format!(
+            "Shared cloud: last successful sync {since} ago — pushed {} (o{} h{} g{}) · pulled {} (o{} h{} g{}){pending_text} · pushed {}",
+            stats.pushed(),
+            stats.pushed_orders,
+            stats.pushed_histories,
+            stats.pushed_gold,
+            stats.pulled(),
+            stats.pulled_orders,
+            stats.pulled_histories,
+            stats.pulled_gold,
+            pushed_at,
+        );
+        if stalled {
+            line.push_str(&format!(
+                " · STALLED: {} passes with pending rows but nothing pushed",
+                self.stalled_passes
+            ));
+        } else if stale {
+            line.push_str(" · sync is stale");
+        }
+        (line, tone)
     }
 }
 
@@ -409,9 +473,16 @@ impl CloudController {
             gate: worker_status.state,
             last_outcome: worker_status.last_outcome,
             last_error: self.last_error.clone().or(worker_status.last_error),
+            last_error_kind: worker_status.last_error_kind,
+            last_error_step: worker_status.last_error_step,
             manual_in_flight: self.manual_in_flight,
             manual_result: self.manual_result.clone(),
             passes: worker_status.passes,
+            pending: worker_status.pending,
+            last_success_at: worker_status.last_success_at,
+            last_pushed_at: worker_status.last_pushed_at,
+            stalled_passes: worker_status.stalled_passes,
+            now: albion_rust_core::clock::unix_millis(std::time::SystemTime::now()),
         }
     }
 }
@@ -502,6 +573,8 @@ mod tests {
             },
             state: GateState::Open,
             finished_at: albion_rust_core::clock::unix_millis(std::time::SystemTime::now()),
+            push_watermark_after: 0,
+            changed: true,
         });
         let (line, tone) = status.line();
         assert_eq!(tone, CloudTone::Ok);
@@ -626,6 +699,8 @@ mod tests {
             },
             state: GateState::Open,
             finished_at: 1,
+            push_watermark_after: 0,
+            changed: true,
         }));
         controller.poll();
         assert!(!controller.manual_in_flight);
@@ -649,6 +724,8 @@ mod tests {
             stats: albion_rust_cloud::SyncStats::default(),
             state: GateState::Rejected,
             finished_at: 1,
+            push_watermark_after: 0,
+            changed: false,
         }));
         controller.poll();
         let result = controller.manual_result.clone().expect("result recorded");
@@ -669,5 +746,92 @@ mod tests {
         assert!(!controller.manual_in_flight);
         let result = controller.manual_result.clone().expect("result recorded");
         assert!(result.contains("sync failed"));
+    }
+
+    fn ok_outcome(now: i64, pushed_orders: usize) -> SyncOutcome {
+        SyncOutcome {
+            stats: albion_rust_cloud::SyncStats {
+                pushed_orders,
+                ..albion_rust_cloud::SyncStats::default()
+            },
+            state: GateState::Open,
+            finished_at: now,
+            push_watermark_after: 0,
+            changed: pushed_orders > 0,
+        }
+    }
+
+    #[test]
+    fn pending_rows_turn_the_status_line_warn_and_not_ok() {
+        let now = 1_000_000;
+        let mut status = CloudStatus {
+            enabled: true,
+            password_set: true,
+            gate: Some(GateState::Open),
+            last_outcome: Some(ok_outcome(now, 0)),
+            last_success_at: Some(now),
+            now: now + 10_000,
+            pending: CloudPending {
+                orders: 4,
+                histories: 0,
+                gold: 0,
+            },
+            ..CloudStatus::default()
+        };
+        let (line, tone) = status.line();
+        assert_eq!(tone, CloudTone::Warn, "pending rows must not be green");
+        assert!(line.contains("pending 4"));
+        assert!(line.contains("last successful sync"));
+        assert!(line.contains("pushed never"));
+
+        status.pending = CloudPending::default();
+        assert_eq!(status.line().1, CloudTone::Ok);
+    }
+
+    #[test]
+    fn stalled_and_stale_syncs_escalate_to_error() {
+        let now = 1_000_000;
+        let mut status = CloudStatus {
+            enabled: true,
+            password_set: true,
+            gate: Some(GateState::Open),
+            last_outcome: Some(ok_outcome(now, 0)),
+            last_success_at: Some(now),
+            now: now + 10_000,
+            pending: CloudPending {
+                orders: 2,
+                ..CloudPending::default()
+            },
+            stalled_passes: STALL_WARN_PASSES,
+            ..CloudStatus::default()
+        };
+        let (line, tone) = status.line();
+        assert_eq!(tone, CloudTone::Error);
+        assert!(line.contains("STALLED"));
+
+        status.stalled_passes = 0;
+        status.pending = CloudPending::default();
+        status.now = now + STALE_SYNC.as_millis() as i64 + 1;
+        let (line, tone) = status.line();
+        assert_eq!(tone, CloudTone::Error);
+        assert!(line.contains("stale"));
+    }
+
+    #[test]
+    fn error_line_names_the_kind_and_failing_step() {
+        let status = CloudStatus {
+            enabled: true,
+            password_set: true,
+            gate: Some(GateState::Open),
+            last_error: Some("network: timed out".to_string()),
+            last_error_kind: Some(SyncErrorKind::Network),
+            last_error_step: Some("push batch 2/4".to_string()),
+            now: 1_000_000,
+            ..CloudStatus::default()
+        };
+        let (line, tone) = status.line();
+        assert_eq!(tone, CloudTone::Error);
+        assert!(line.contains("[network]"));
+        assert!(line.contains("(push batch 2/4)"));
     }
 }

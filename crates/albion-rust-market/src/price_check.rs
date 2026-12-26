@@ -25,10 +25,12 @@ pub struct PriceRow {
     /// Best (cheapest) sell order price in silver and the amount at that price.
     pub sell_price: Option<i64>,
     pub sell_amount: i64,
+    /// `last_seen_at` of the sell order(s) behind `sell_price`.
     pub sell_at: Option<i64>,
     /// Best (highest) buy order price in silver and the amount at that price.
     pub buy_price: Option<i64>,
     pub buy_amount: i64,
+    /// `last_seen_at` of the buy order(s) behind `buy_price`.
     pub buy_at: Option<i64>,
 }
 
@@ -141,10 +143,10 @@ pub fn aggregate(orders: &[StoredOrder]) -> Vec<PriceRow> {
         match order.auction_type.as_str() {
             "offer" => group
                 .sell
-                .observe_min(silver, order.amount, order.observed_at),
+                .observe_min(silver, order.amount, order.last_seen_at),
             "request" => group
                 .buy
-                .observe_max(silver, order.amount, order.observed_at),
+                .observe_max(silver, order.amount, order.last_seen_at),
             _ => {}
         }
     }
@@ -390,6 +392,7 @@ mod tests {
             expires: None,
             source: "capture".to_string(),
             observed_at: 1_000,
+            last_seen_at: 1_000,
         };
         let rows = aggregate(&[
             stored(1, "0006", "offer", 920_000, 1),
@@ -488,5 +491,45 @@ mod tests {
         let martlock = merged.iter().find(|row| row.city == "Martlock").unwrap();
         assert_eq!(martlock.sell_price, Some(85));
         assert_eq!(martlock.sell_amount, 0);
+    }
+
+    /// Phase 4 regression lock: Price Checker rows carry the same newest
+    /// `last_seen_at` as Live for the same scope, including after an identical
+    /// snapshot advances freshness.
+    #[test]
+    fn price_checker_age_matches_live_age_for_the_same_scope() {
+        let mut store = Store::open_in_memory().expect("open");
+        let now = 1_700_000_000_000i64;
+        let snapshot = Observation::MarketOrders(MarketOrdersObservation {
+            source: AuctionSource::Offers,
+            server_id: None,
+            location_id: "0007".to_string(),
+            context: None,
+            snapshot_hash: "same".to_string(),
+            orders: vec![
+                order(1, "0007", "offer", 910_000, 5),
+                order(2, "0007", "request", 800_000, 3),
+            ],
+        });
+        store
+            .insert_observations(std::slice::from_ref(&snapshot), now - 2 * 86_400_000)
+            .unwrap();
+        store
+            .insert_observations(&[snapshot], now - 60_000)
+            .unwrap();
+
+        let live = store.latest_orders("T4_SOUL", None).unwrap();
+        assert_eq!(live.len(), 2);
+        let live_ts = live[0].last_seen_at;
+
+        let rows = price_check(&store, "T4_SOUL", Some(1), Some(0)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sell_at, Some(live_ts));
+        assert_eq!(rows[0].buy_at, Some(live_ts));
+        assert_eq!(
+            crate::freshness(rows[0].sell_at, now).label,
+            crate::freshness(Some(live_ts), now).label,
+            "Price Checker must show the same age as Live"
+        );
     }
 }

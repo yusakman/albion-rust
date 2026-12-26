@@ -101,7 +101,7 @@ pub fn format_share_with(board: &Board, tax: TaxConfig, now: i64, use_buy_order:
             city.city,
             opt_silver(city.quote.cheapest_ask),
             opt_silver(city.quote.best_bid),
-            age_of(city.quote.cheapest_ask_at.or(city.quote.best_bid_at), now),
+            crate::freshness(city.quote.cheapest_ask_at.or(city.quote.best_bid_at), now).label,
         );
     }
 
@@ -139,22 +139,6 @@ fn silver(value: i64) -> String {
         format!("-{grouped}")
     } else {
         grouped
-    }
-}
-
-fn age_of(at: Option<i64>, now: i64) -> String {
-    let Some(at) = at else {
-        return "-".to_string();
-    };
-    let seconds = (now - at).max(0) / 1000;
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds < 3600 {
-        format!("{}m", seconds / 60)
-    } else if seconds < 86_400 {
-        format!("{}h", seconds / 3600)
-    } else {
-        format!("{}d", seconds / 86_400)
     }
 }
 
@@ -256,9 +240,9 @@ mod tests {
 
     #[test]
     fn age_buckets() {
-        assert_eq!(age_of(Some(0), 5_000), "5s");
-        assert_eq!(age_of(Some(0), 120_000), "2m");
-        assert_eq!(age_of(Some(0), 7_200_000), "2h");
-        assert_eq!(age_of(None, 0), "-");
+        assert_eq!(crate::freshness(Some(0), 5_000).label, "5s");
+        assert_eq!(crate::freshness(Some(0), 120_000).label, "2m");
+        assert_eq!(crate::freshness(Some(0), 7_200_000).label, "2h");
+        assert_eq!(crate::freshness(None, 0).label, "-");
     }
 }

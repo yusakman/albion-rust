@@ -126,6 +126,20 @@ aggregated market rows between two clients (see README "Shared cloud").
    capture/decode thread and never the egui thread), woken by store writes and
    a 60 s backstop tick, with independent push/pull watermarks in the store's
    `meta` table.
+5. **Observability.** Every pass emits one log line: `info` when rows moved or a
+   watermark advanced (trigger, server, watermark before/after, rows selected,
+   pushed/pulled per table, duration) and `debug` when empty with the reason
+   (`no local rows newer than push watermark X`, `pull returned 0`, or a pull
+   that was all own-device/duplicate). Failures log at `error` with a classified
+   kind (`network`/`auth`/`server`/`store-busy`/`other`) and the failing step
+   (`open local store`, `push batch k/n`, `pull`, `insert pulled rows`).
+6. **Pending and freshness in the status line.** `Store::cloud_pending_counts`
+   reports local rows newer than the push watermark, so "0 pushed" is
+   distinguishable from "0 pending". The status line shows pending rows (amber
+   while non-zero, never green), how long ago the last successful sync ran, and
+   when rows were last pushed; it escalates to red when a visit is stale
+   (`STALE_SYNC`) or a push stays stalled for `STALL_WARN_PASSES` passes. A
+   failed push never advances the watermark, so the pending rows retry.
 
 ## Distribution and installer
 
@@ -171,3 +185,50 @@ Windows") and decode the
 resulting pcapng with `dump-packet`, which needs neither admin nor the `live`
 feature. The live `capture`/`replay` sources stay as-is; revisit when the
 `pcap` crate ships its runtime-loading Windows implementation.
+
+## Freshness model (local store)
+
+The Go client keeps only the first observation of an identical snapshot; we
+keep dedup but track freshness separately.
+
+- **`observed_orders.last_seen_at`** (schema 6). `observed_at` remains the
+  capture time that first introduced the row; `last_seen_at` is the newest time
+  the same row was seen again. `insert_observations` upserts on
+  `(server_id, snapshot_hash, order_id)` and sets
+  `last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`, so replay is
+  still idempotent in row count while a repeated listing advances freshness.
+  Existing databases backfill `last_seen_at` from `observed_at` on upgrade.
+  Any order write (new rows or an advanced `last_seen_at`) bumps
+  `orders_revision`, which is what the desktop view polls for changes.
+- **One latest-orders slice rule.** `latest_orders`, `latest_orders_scoped`,
+  `latest_orders_for_item` and `latest_orders_filtered[_with_cloud]` all share
+  one window function: partition by
+  `(item, location, side, quality, enchantment)` — **without** `source` or
+  `server` — rank by `last_seen_at DESC`, local before `cloud%` on a tie, then
+  `observed_at`. A cloud row and a local row for the same slice therefore
+  compete; the older cloud row is gone instead of surviving beside a newer
+  local one, and a captured order is never duplicated across the server ids a
+  local and a pulled row carry. Live, Price Checker and the Best local leg all
+  read through this rule. `insert_observations` upserts on
+  `(server_id, snapshot_hash, order_id)`, so re-observation advances
+  `last_seen_at` without adding a row; `insert_cloud_rows` stays
+  `INSERT OR IGNORE` and does not advance freshness for a duplicate pull.
+- **`DEFAULT_MAX_LOCAL_AGE` is 24 h**, not zero: a capture older than that is
+  stale and the Best board reports it as a warning instead of presenting it as
+  a live quote. `local_quotes_detailed` returns who was dropped and how old the
+  newest dropped row was (`Duration::ZERO` still disables the cap).
+- **Shared age helper.** `albion_rust_market::freshness` /
+  `age_bucket` / `short_age` produce the label (`5s`/`2m`/`3h`/`4d`) and the
+  three-tier freshness bucket rendered by every tab (Live AGE, Price Checker
+  AGE column, Best per-city freshness, `--orders` AGE).
+- **Cross-tab freshness contract.** `freshness_report()` compares the newest
+  `last_seen_at` per `(canonical city, item, side)` across the three tabs and
+  returns typed `FreshnessDivergence`s (newest tab/timestamp, lagging tab,
+  its timestamp, `lag_ms`). On divergence the newest timestamp wins (Live,
+  Price Checker rows, Best board converge on it), a `warn!` logs
+  `item`/`location`/`side`/`live_at`/`tab_at`/`lag_ms`, and the Price Checker
+  and Best Price tabs show a persistent amber banner naming each lagging
+  scope and its age delta until the next refresh clears it. The same summary
+  is written as the `freshness:` line in **Copy diagnostics** (rendered by
+  `albion_rust_core::logging::diagnostics`). A tab that has no row for a
+  scope is not flagged — only a tab holding an older timestamp is.

@@ -33,7 +33,8 @@ pub use payload::{
     CloudRow, ROW_BATCH, chunks,
 };
 pub use sync::{
-    SyncConfig, SyncHandle, SyncOutcome, SyncStats, SyncWorker, WorkerStatus, cloud_source,
+    CloudTransport, STALL_WARN_PASSES, SupabaseTransport, SyncConfig, SyncError, SyncErrorKind,
+    SyncHandle, SyncOutcome, SyncStats, SyncWorker, Trigger, WorkerStatus, cloud_source,
     pulled_rows, sync_once,
 };
 

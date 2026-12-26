@@ -288,15 +288,27 @@ is never logged (the config's `Debug` redacts it).
 In the desktop view the top bar has a **Shared cloud** checkbox, a masked
 **Password** field (with **Show** to reveal it), a **Sync now** button and a
 status line showing the last push/pull counts or the error (wrong
-password, network failure). The error line keeps the last good push/pull counts
-and a **Copy diagnostics** button appears next to it while an error is shown.
-Toggling or changing the password restarts the background sync worker and saves
-`[cloud]` back to `config.toml`; the worker runs on a plain thread, wakes when
-the store gains rows and on a 60 s backstop tick, and pushes new local rows
-while pulling the partner's (pulled rows are tagged `cloud:<device>:` so they
-are never echoed back). A pull that writes rows wakes the window immediately,
-and while the worker is attached the view polls at least once a second so a
-push/pull outcome appears without waiting for the 5 s poll. The same work is
+password, network failure). The status line also shows how long ago the last
+successful sync ran, when rows were last pushed, and how many local rows are
+still pending (waiting above the push watermark) — a non-zero pending count
+turns the line amber instead of green, and a stale or repeatedly stalled push
+turns it red. A pass that moved nothing (pull returned 0, only own-device rows,
+or only duplicates) is reported as filtered-out rather than as a success. The
+error line names the failure kind (`[network]`, `[auth]`, `[server]`,
+`[store-busy]`) and the failing step (`push batch 2/4`), keeps the last good
+push/pull counts, and a **Copy diagnostics** button appears next to it while an
+error is shown. Each pass logs at `info` when rows moved or a watermark advanced
+and at `debug` when empty, with the exact reason (no local rows newer than the
+push watermark, pull returned 0, or only own-device/duplicate rows). Toggling or
+changing the password restarts the background sync worker and saves `[cloud]`
+back to `config.toml`; the worker runs on a plain thread, wakes when the store
+gains rows and on a 60 s backstop tick, and pushes new local rows while pulling
+the partner's (pulled rows are tagged `cloud:<device>:` so they are never
+echoed back). A pull that writes rows wakes the window immediately, and while
+the worker is attached the view polls at least once a second so a push/pull
+outcome appears without waiting for the 5 s poll. Pulled rows compete with local
+captures in the same latest-orders slice: the newest `last_seen_at` wins (local
+on a tie), so a stale cloud row never hides a fresh capture. The same work is
 available from the CLI: `albion-rust cloud status|test|sync`.
 
 The desktop view makes **no** network calls for icons or names unless you set
@@ -416,9 +428,15 @@ send back.
 
 The desktop header has a **Copy diagnostics** button: it copies the version,
 database and log paths, capture counters (including `store failed`), cloud
-status, the last error, and the last 200 log lines to the clipboard so the
-partner can paste them into chat. No password or player-identifying data is
-included.
+status, a cross-tab freshness summary (`freshness: all tabs agree` or the
+scopes where a tab is behind Live), the last error, and the last 200 log lines
+to the clipboard so the partner can paste them into chat. No password or
+player-identifying data is included.
+
+If the Price Checker or Best Price tab holds data older than the Live tab for
+the same item/location/side, the newest timestamp is adopted and a persistent
+amber banner on that tab names the lagging scope and its age delta until the
+next refresh re-checks it.
 
 ### "Packets arrive but no rows" (session location unknown)
 

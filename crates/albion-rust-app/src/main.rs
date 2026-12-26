@@ -772,12 +772,13 @@ fn run_orders(
     }
 
     println!(
-        "{:<8} {:<14} {:>3} {:>3} {:>10} {:>6} {:<8} OBSERVED_AT",
-        "LOCATION", "ITEM", "QL", "EN", "PRICE", "AMOUNT", "TYPE"
+        "{:<8} {:<14} {:>3} {:>3} {:>10} {:>6} {:<8} {:>8} OBSERVED_AT",
+        "LOCATION", "ITEM", "QL", "EN", "PRICE", "AMOUNT", "TYPE", "AGE"
     );
+    let now = albion_rust_core::clock::unix_millis(std::time::SystemTime::now());
     for order in &orders {
         println!(
-            "{:<8} {:<14} {:>3} {:>3} {:>10} {:>6} {:<8} {}",
+            "{:<8} {:<14} {:>3} {:>3} {:>10} {:>6} {:<8} {:>8} {}",
             order.location_id,
             order.item_type_id,
             order.quality_level,
@@ -785,6 +786,7 @@ fn run_orders(
             order.unit_price_silver,
             order.amount,
             order.auction_type,
+            albion_rust_market::freshness(Some(order.last_seen_at), now).label,
             order.observed_at,
         );
     }
@@ -1377,23 +1379,39 @@ fn run_cloud(
                 );
             }
             let stats = outcome.stats;
+            let pending = albion_rust_store::Store::open(&db_path)
+                .ok()
+                .and_then(|store| {
+                    store
+                        .cloud_pending_counts(
+                            i64::from(server_id.numeric()),
+                            outcome.push_watermark_after,
+                        )
+                        .ok()
+                })
+                .unwrap_or_default();
             if json {
                 println!(
                     "{}",
                     serde_json::json!({
                         "pushed": { "orders": stats.pushed_orders, "histories": stats.pushed_histories, "gold": stats.pushed_gold },
                         "pulled": { "orders": stats.pulled_orders, "histories": stats.pulled_histories, "gold": stats.pulled_gold },
+                        "push_watermark_after": outcome.push_watermark_after,
+                        "changed": outcome.changed,
+                        "pending": { "orders": pending.orders, "histories": pending.histories, "gold": pending.gold },
                     })
                 );
             } else {
                 println!(
-                    "cloud sync: pushed orders={} histories={} gold={} · pulled orders={} histories={} gold={}",
+                    "cloud sync: pushed orders={} histories={} gold={} · pulled orders={} histories={} gold={} · watermark={} · pending={}",
                     stats.pushed_orders,
                     stats.pushed_histories,
                     stats.pushed_gold,
                     stats.pulled_orders,
                     stats.pulled_histories,
-                    stats.pulled_gold
+                    stats.pulled_gold,
+                    outcome.push_watermark_after,
+                    pending.total(),
                 );
             }
         }
