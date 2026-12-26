@@ -287,13 +287,16 @@ is never logged (the config's `Debug` redacts it).
 
 In the desktop view the top bar has a **Shared cloud** checkbox, a masked
 **Password** field (with **Show** to reveal it), a **Sync now** button and a
-status line showing the last push/pull counts or the error (wrong
-password, network failure). The status line also shows how long ago the last
-successful sync ran, when rows were last pushed, and how many local rows are
-still pending (waiting above the push watermark) — a non-zero pending count
-turns the line amber instead of green, and a stale or repeatedly stalled push
-turns it red. A pass that moved nothing (pull returned 0, only own-device rows,
-or only duplicates) is reported as filtered-out rather than as a success. The
+status line that reports the last pass's **acknowledged** push count and
+returned/inserted/updated/filtered pull counts, e.g.
+`Shared cloud: last pass 4s ago — pushed 12 (ack 12) · pulled 3 (returned 5,
+inserted 2, updated 1, filtered 2) · pending 0 · last ack 4s ago · last row
+4s ago`. The two figures are deliberately separate: the server's `ack` count
+says how many rows it actually stored (selected but `ack 0` is
+`push selected N, ack 0 — server stored nothing`, a red line), and
+`returned R, all filtered (own O, dup D)` says a pull brought back only our own
+echo or rows we already had. A pass that moved no rows is neutral, never green;
+non-zero pending is amber and a stale or repeatedly stalled push is red. The
 error line names the failure kind (`[network]`, `[auth]`, `[server]`,
 `[store-busy]`) and the failing step (`push batch 2/4`), keeps the last good
 push/pull counts, and a **Copy diagnostics** button appears next to it while an
@@ -304,12 +307,54 @@ changing the password restarts the background sync worker and saves `[cloud]`
 back to `config.toml`; the worker runs on a plain thread, wakes when the store
 gains rows and on a 60 s backstop tick, and pushes new local rows while pulling
 the partner's (pulled rows are tagged `cloud:<device>:` so they are never
-echoed back). A pull that writes rows wakes the window immediately, and while
-the worker is attached the view polls at least once a second so a push/pull
-outcome appears without waiting for the 5 s poll. Pulled rows compete with local
+echoed back). The last five passes are persisted in `meta` (bounded to 2 KB) so
+the status line, diagnostics and the CLI agree after a restart. A pull that
+writes rows wakes the window immediately, and while the worker is attached the
+view polls at least once a second so a push/pull outcome appears without
+waiting for the 5 s poll. Pulled rows resolve per order alongside local
 captures in the same latest-orders slice: the newest `last_seen_at` wins (local
-on a tie), so a stale cloud row never hides a fresh capture. The same work is
-available from the CLI: `albion-rust cloud status|test|sync`.
+on a tie), and a partner's narrow query adds rows instead of replacing the
+listing; an order dropped by a later snapshot ages out at the 24 h freshness
+bound. Each PC sends a per-install `device` id (`cloud_device_id`), so any
+number of PCs sharing one password can tell each other's rows from their own
+echo. The same work is available from the CLI: `albion-rust cloud status|test|sync`,
+with `albion-rust cloud status --last-passes` printing the last five pass
+records (device, server, endpoint, selected/ack, returned/inserted/updated and
+the push/pull watermarks before→after).
+
+#### Verifying shared cloud between machines (2–4 PCs)
+
+Run the same build on every PC, all pointed at the same game server and the same
+shared password, then walk through this checklist:
+
+1. On **PC A**, tick **Shared cloud**, type the shared password, and let live
+   capture run in a city (e.g. Thetford). The status line should move from
+   `waiting for first sync…` to `last pass … pushed N (ack N)` — the `ack`
+   figure is the number the server confirmed it stored, not the number sent.
+   The diagnostics header (`Copy diagnostics`, or
+   `albion-rust cloud status --last-passes`) shows the per-install
+   `device=… server=… endpoint=…` so two PCs can be compared.
+2. On **PC B**, enable the same password. Within one sync pass (a store write or
+   the 60 s tick) the status line should read
+   `pulled N (returned R, inserted I, updated U, filtered F)` with `I` ≥ 1 (an
+   `updated` row means a re-observed order or a newer snapshot for a row B
+   already had), and **Best price** / **Price Checker** for the item A looked
+   at should show A's price as fresh. Note the `device` id in `Copy
+   diagnostics` is different on every PC; that is what lets partners see each
+   other.
+3. On **PC B**, look at a *different* item in a *different* city (e.g.
+   Brecilien). Its capture becomes fresh locally and pushes; PC C and PC D
+   should see that item's price for B's city regardless of where they stand.
+4. If a pass reports `push selected S, ack 0 — server stored nothing`, the
+   server did not accept the batch: re-check the shared password and the
+   `cloud_ingest` counts in the diagnostics. If it reports
+   `pull returned R, all filtered (own O, dup D)`, the rows returned were our
+   own echo or already stored — not a failure, but not new data either.
+5. Kill and restart any PC: the per-server watermarks in `meta` resume the
+   push/pull without re-sending old rows or re-pulling everything.
+6. Toggle **Shared cloud** off (or leave the password blank): nothing leaves the
+   machine, no sync worker is spawned, and the status line reads
+   `Shared cloud: off (nothing leaves this machine)`.
 
 The desktop view makes **no** network calls for icons or names unless you set
 these flags or flip the **Icons** / **Names** checkboxes in the toolbar. Both
@@ -428,10 +473,14 @@ send back.
 
 The desktop header has a **Copy diagnostics** button: it copies the version,
 database and log paths, capture counters (including `store failed`), cloud
-status, a cross-tab freshness summary (`freshness: all tabs agree` or the
-scopes where a tab is behind Live), the last error, and the last 200 log lines
-to the clipboard so the partner can paste them into chat. No password or
-player-identifying data is included.
+status (the status line plus a `device=… server=… endpoint=…` header and the
+last five passes with push selected/ack/batches, pull
+returned/inserted/updated/own/dup/foreign and both watermarks before→after — the
+push/pull checker), a cross-tab freshness summary (`freshness: all tabs agree`
+or the scopes where a tab is behind Live), the last error, and the last 200 log
+lines to the clipboard so the partner can paste them into chat. No password or
+player-identifying data is included (the per-install device id is a random
+install id, not an account or character).
 
 If the Price Checker or Best Price tab holds data older than the Live tab for
 the same item/location/side, the newest timestamp is adopted and a persistent

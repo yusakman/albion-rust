@@ -16,6 +16,43 @@ use thiserror::Error;
 use crate::builtin::{SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL};
 use crate::payload::{CloudPull, CloudRow};
 
+/// Counts the RPC reports for one `cloud_ingest` call. `None` on a field means
+/// the server did not return it in the payload (see [`IngestAck::observed`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IngestAck {
+    pub orders: Option<usize>,
+    pub histories: Option<usize>,
+    pub gold: Option<usize>,
+}
+
+impl IngestAck {
+    /// True when the server echoed at least one of the three counts. An old
+    /// server that returns only `{"ok":true}` leaves this false, and the push
+    /// must advance optimistically instead of claiming the rows were verified.
+    #[must_use]
+    pub fn observed(&self) -> bool {
+        self.orders.is_some() || self.histories.is_some() || self.gold.is_some()
+    }
+
+    /// Total stored count when the server returned all three counts, else
+    /// `None` (unknown).
+    #[must_use]
+    pub fn total_known(&self) -> Option<usize> {
+        match (self.orders, self.histories, self.gold) {
+            (Some(o), Some(h), Some(g)) => Some(o + h + g),
+            _ => None,
+        }
+    }
+}
+
+/// The result of one `cloud_ingest` call: an `ok:true` response carrying an
+/// optional stored-count echo (`0.2`). `ok:false` is a hard error, not a
+/// zero-stored ack.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IngestOutcome {
+    pub ack: IngestAck,
+}
+
 /// Errors from the shared-cloud client.
 #[derive(Debug, Error)]
 pub enum CloudError {
@@ -29,26 +66,44 @@ pub enum CloudError {
     Decode(String),
 }
 
-/// Request body for `cloud_ingest`.
+/// Request body for `cloud_ingest`. `p_device` is the per-install identity the
+/// server stamps on each row (Phase 1.1); `p_key` alone is the gate.
 #[derive(Debug, Serialize)]
 struct IngestBody<'a> {
     p_key: &'a str,
+    p_device: &'a str,
     p_rows: &'a [CloudRow],
 }
 
-/// Request body for `cloud_pull`.
+/// Request body for `cloud_pull`. Includes `p_device` so a server can exclude
+/// the caller's own rows; the client also filters on `device` itself.
+///
+/// Phase 3: `p_since_seq` is the monotonic cursor (`ingest_seq`) the server
+/// pages by, and `p_limit` caps the page. `p_since` (the `observed_at` cursor)
+/// is kept for old servers that do not know the seq/length fields yet.
 #[derive(Debug, Serialize)]
 struct PullBody<'a> {
     p_key: &'a str,
+    p_device: &'a str,
     p_server: i64,
     p_since: i64,
+    p_since_seq: i64,
+    p_limit: usize,
 }
 
-/// Response body of `cloud_ingest`.
+/// Response body of `cloud_ingest`. `ok` defaults to false so a body that
+/// omits it (or a non-object) is a failure. The three counts are optional: an
+/// upgraded server returns them, an older one returns only `ok`.
 #[derive(Debug, Deserialize)]
 struct IngestResponse {
     #[serde(default)]
     ok: bool,
+    #[serde(default)]
+    orders: Option<usize>,
+    #[serde(default)]
+    histories: Option<usize>,
+    #[serde(default)]
+    gold: Option<usize>,
 }
 
 /// PostgREST error body, used to spot the SQLSTATE the gate raises.
@@ -95,10 +150,22 @@ impl SupabaseClient {
     }
 
     /// Push a batch of rows. Idempotent: `on conflict do nothing` server-side.
-    pub async fn ingest(&self, key: &str, rows: &[CloudRow]) -> Result<(), CloudError> {
+    /// The returned outcome echoes the server's stored counts when present;
+    /// `ok:false` is a failed push (a `Decode` error, never a zero ack).
+    ///
+    /// `device` is the per-install identity (`p_device`) the server stamps on
+    /// every row; pass `""` only for an old server/mock that does not know the
+    /// field yet (Phase 1.2 fallback).
+    pub async fn ingest(
+        &self,
+        key: &str,
+        device: &str,
+        rows: &[CloudRow],
+    ) -> Result<IngestOutcome, CloudError> {
         let url = format!("{}/rest/v1/rpc/cloud_ingest", self.base_url);
         let body = serde_json::to_string(&IngestBody {
             p_key: key,
+            p_device: device,
             p_rows: rows,
         })
         .map_err(|error| CloudError::Decode(error.to_string()))?;
@@ -130,22 +197,40 @@ impl SupabaseClient {
                 "cloud_ingest returned ok=false".to_string(),
             ));
         }
-        Ok(())
+        Ok(IngestOutcome {
+            ack: IngestAck {
+                orders: parsed.orders,
+                histories: parsed.histories,
+                gold: parsed.gold,
+            },
+        })
     }
 
-    /// Pull every row for `server` newer than `since` (unix millis of
-    /// `observed_at`).
+    /// Pull one page of rows for `server` newer than the cursor.
+    ///
+    /// `since` is the legacy `observed_at` cursor (unix millis), kept for
+    /// servers that predate Phase 3; `since_seq` is the monotonic `ingest_seq`
+    /// cursor (`p_since_seq`); `limit` is the page size (`p_limit`). An
+    /// upgraded server pages by `p_since_seq` and returns `next_seq` in the
+    /// response. `device` is sent as `p_device` so the server can exclude the
+    /// caller's own rows; the client filters on `device` too.
     pub async fn pull(
         &self,
         key: &str,
+        device: &str,
         server: ServerId,
         since: i64,
+        since_seq: i64,
+        limit: usize,
     ) -> Result<CloudPull, CloudError> {
         let url = format!("{}/rest/v1/rpc/cloud_pull", self.base_url);
         let body = serde_json::to_string(&PullBody {
             p_key: key,
+            p_device: device,
             p_server: i64::from(server.numeric()),
             p_since: since,
+            p_since_seq: since_seq,
+            p_limit: limit,
         })
         .map_err(|error| CloudError::Decode(error.to_string()))?;
         let response = self

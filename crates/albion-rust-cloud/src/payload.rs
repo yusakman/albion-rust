@@ -9,10 +9,15 @@
 use albion_rust_store::{CloudPushGold, CloudPushHistory, CloudPushOrder};
 use serde::{Deserialize, Serialize};
 
-/// Maximum rows pushed per `cloud_ingest` call. A few hundred keeps request
-/// bodies small (each order row is ~200 bytes of JSON) without giving up
-/// batching.
-pub const ROW_BATCH: usize = 500;
+/// Maximum rows pushed per `cloud_ingest` call. A thousand keeps request
+/// bodies small enough for PostgREST while halving the number of serial round
+/// trips a large push needs (0.7 / EF-5).
+pub const ROW_BATCH: usize = 1000;
+
+/// Maximum rows requested per `cloud_pull` page (Phase 3.4 / EF-4). A pull
+/// walks the shared table in pages of this size so the client never holds
+/// more than one page in memory.
+pub const CLOUD_PULL_PAGE: usize = 500;
 
 /// One pushed row, tagged by which table it belongs to.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -21,6 +26,15 @@ pub enum CloudRow {
     Orders(CloudOrderRow),
     Histories(CloudHistoryRow),
     Gold(CloudGoldRow),
+}
+
+/// A push envelope: the rows plus the per-install device identity (`p_device`,
+/// Phase 1.1) that the server stamps into each row's `device` column. The
+/// password hash in `p_key` stays the auth/gate key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PushBatch<'a> {
+    pub device: &'a str,
+    pub rows: &'a [CloudRow],
 }
 
 /// A local `observed_orders` row ready to push.
@@ -113,6 +127,11 @@ pub struct CloudGold {
 }
 
 /// The `cloud_pull` response body.
+///
+/// Phase 3: an upgraded server returns a monotonic `next_seq` cursor
+/// (`ingest_seq` of the last row in this page). A server that predates the
+/// seq cursor omits it; the client then falls back to the `observed_at`
+/// watermark. Missing tables decode as empty (E4.3).
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CloudPull {
     #[serde(default)]
@@ -121,6 +140,10 @@ pub struct CloudPull {
     pub histories: Vec<CloudHistory>,
     #[serde(default)]
     pub gold: Vec<CloudGold>,
+    /// Monotonic cursor to pass back as `p_since_seq` for the next page
+    /// (Phase 3.1). `None` when the server does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_seq: Option<i64>,
 }
 
 impl CloudPull {
@@ -140,6 +163,19 @@ impl CloudPull {
             .chain(self.histories.iter().map(|row| row.observed_at))
             .chain(self.gold.iter().map(|row| row.observed_at))
             .max()
+    }
+
+    /// Number of rows in the page across all three tables.
+    #[must_use]
+    pub fn row_count(&self) -> usize {
+        self.orders.len() + self.histories.len() + self.gold.len()
+    }
+
+    /// Whether this page has fewer rows than the requested limit, so no more
+    /// pages follow (Phase 3.4).
+    #[must_use]
+    pub fn is_last_page(&self, limit: usize) -> bool {
+        self.row_count() < limit
     }
 }
 

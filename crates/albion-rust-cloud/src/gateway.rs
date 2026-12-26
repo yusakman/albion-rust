@@ -75,6 +75,26 @@ pub fn device_key(password: &str) -> String {
     hex::encode(digest)
 }
 
+/// `meta` key holding this install's stable, random device identity.
+///
+/// Phase 1.1: the password hash authenticates (`p_key`); the device id is the
+/// *identity* stamped on the rows this install pushes, so N players sharing
+/// one password can tell each other's rows from their own echo.
+pub const DEVICE_ID_META_KEY: &str = "cloud_device_id";
+
+/// Marks that a device id has been seeded for this install.
+pub const DEVICE_ID_SEEDED_META_KEY: &str = "cloud_device_id_seeded";
+
+/// Generate a fresh random device id (UUID v4, 32 hex chars).
+///
+/// Stored once in `meta` and reused for the life of the install; a reinstall
+/// (fresh DB) generates a new one (E2.2), which is correct: its rows are
+/// partner rows to everyone else.
+#[must_use]
+pub fn new_device_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

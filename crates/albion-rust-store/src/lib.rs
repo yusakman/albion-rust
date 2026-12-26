@@ -4,16 +4,20 @@
 //! replaying the same capture does not duplicate floods.
 
 use std::path::Path;
+use std::time::Duration;
 
 use albion_rust_albion::Observation;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 /// How long a connection waits for another writer (capture vs sync vs UI)
 /// before returning `SQLITE_BUSY` instead of failing immediately.
 const BUSY_TIMEOUT_MS: i64 = 5000;
+/// How many times a migration step re-runs after `SQLITE_BUSY` before giving
+/// up for this open (Phase 5.4 / E4.9). The next `Store::open` tries again.
+const MIGRATION_BUSY_RETRIES: u32 = 5;
 /// Rows inserted per transaction when pulling from the shared cloud, so a
 /// first sync never holds SQLite's single writer lock for the whole download.
 const CLOUD_PULL_CHUNK: usize = 2000;
@@ -24,6 +28,11 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// The database on disk was migrated by a newer build (schema version
+    /// higher than this binary knows). Refusing to run older SQL against it
+    /// beats corrupting it or failing with a cryptic "no such column" later.
+    #[error("schema version {found} is newer than the supported version {expected}")]
+    SchemaNewer { found: i64, expected: i64 },
 }
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -265,31 +274,113 @@ impl Store {
             "#,
         )?;
         if !had_last_seen_at {
-            let has_table: bool = self.conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master
-                                WHERE type = 'table' AND name = 'observed_orders')",
-                [],
-                |row| row.get(0),
+            self.migrate_schema_6()?;
+        }
+        // Schema 7 indexes for the additive slice lookup and the push/pending
+        // scan (EF-2, EF-3). `CREATE INDEX IF NOT EXISTS` is idempotent, so this
+        // also installs them on a database already at schema 6. Phase 5.4: one
+        // transaction + a busy retry, so a concurrent `Store::open` (capture +
+        // UI + sync worker during a migration) waits for the winner instead of
+        // failing on the first index and leaving the DB half-migrated.
+        self.migrate_with_busy_retry("schema 7 indexes", || {
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS ix_observed_orders_slice_rank
+                     ON observed_orders (item_type_id, location_id, auction_type, quality_level,
+                                         enchantment_level, last_seen_at DESC);
+                 CREATE INDEX IF NOT EXISTS ix_observed_orders_server_time
+                     ON observed_orders (server_id, observed_at);",
             )?;
-            if has_table {
-                // `ADD COLUMN` is one statement, so a concurrent `Store::open`
-                // that already added it just fails here and is ignored.
-                let _ = self.conn.execute(
-                    "ALTER TABLE observed_orders
-                         ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0",
-                    [],
-                );
+            Ok(())
+        })?;
+        // Seed the EF-1 monotonic counter once so `data_version()` is a single
+        // meta read on an upgraded database too; the old fingerprint is what the
+        // value starts from, so no poll can miss a change across the upgrade.
+        let has_version: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'data_version')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_version {
+            let seed = self.data_version_fallback()?.max(1);
+            self.conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('data_version', ?1)",
+                params![seed.to_string()],
+            )?;
+        }
+        // E4.10: another, newer build may have already migrated this file. A
+        // version higher than ours is refused clearly instead of silently
+        // running schema-7 SQL against a schema-8 database; a failure here
+        // leaves the DB readable (we do not write anything).
+        let found = self.schema_version();
+        if found > SCHEMA_VERSION {
+            tracing::warn!(
+                found,
+                expected = SCHEMA_VERSION,
+                message = "schema_version_newer"
+            );
+            return Err(StoreError::SchemaNewer {
+                found,
+                expected: SCHEMA_VERSION,
+            });
+        }
+        // Only write `schema_version` when it differs: every `Store::open` (each
+        // Best fetch, each sync pass) would otherwise take a write lock just to
+        // upsert an unchanged value, contending with live capture.
+        if found != SCHEMA_VERSION {
+            self.migrate_with_busy_retry("write schema_version", || {
                 self.conn.execute(
-                    "UPDATE observed_orders SET last_seen_at = observed_at
-                      WHERE last_seen_at = 0",
-                    [],
+                    "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![SCHEMA_VERSION.to_string()],
                 )?;
-            }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Schema-6 step: add and backfill `last_seen_at`, and drop/recreate the
+    /// two indexes whose definition changed (`observed_at` → `last_seen_at`).
+    ///
+    /// Phase 5.4 / E4.9: the drop + create pair runs in **one transaction**
+    /// with a busy retry. Before this, a `SQLITE_BUSY` on either statement left
+    /// the index dropped and the next query failed with `no such index:
+    /// ix_observed_orders_slice` (the error that stopped the partner's sync
+    /// worker). On any failure the transaction rolls back, so the previous
+    /// index survives and the next `Store::open` retries the whole step.
+    fn migrate_schema_6(&self) -> Result<()> {
+        let has_table: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                            WHERE type = 'table' AND name = 'observed_orders')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_table {
+            return Ok(());
+        }
+        self.migrate_with_busy_retry("schema 6 last_seen_at", || {
+            // `ADD COLUMN` is one statement, so a concurrent `Store::open` that
+            // already added it just fails here and is ignored. It runs outside
+            // the transaction (SQLite cannot roll back a DDL statement inside
+            // one cleanly across versions, and it is idempotent either way).
+            let _ = self.conn.execute(
+                "ALTER TABLE observed_orders
+                     ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE observed_orders SET last_seen_at = observed_at
+                  WHERE last_seen_at = 0",
+                [],
+            )?;
             // A schema-5 index of the same name still references `observed_at`;
-            // drop and recreate when that is the definition we find.
+            // drop and recreate when that is the definition we find. The
+            // update + drop + create share one transaction (E4.9), so a
+            // `SQLITE_BUSY` on the create rolls the drop back and the old
+            // index survives for the retry instead of leaving `no such index`.
             for name in ["ix_observed_orders_item", "ix_observed_orders_slice"] {
-                let stale = self
-                    .conn
+                let stale = tx
                     .query_row(
                         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
                         params![name],
@@ -299,28 +390,51 @@ impl Store {
                     .flatten()
                     .is_some_and(|sql| sql.contains("observed_at"));
                 if stale {
-                    self.conn.execute_batch(&format!("DROP INDEX {name}"))?;
+                    tx.execute_batch(&format!("DROP INDEX {name}"))?;
                 }
             }
-            self.conn.execute_batch(
+            tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS ix_observed_orders_item
                      ON observed_orders (server_id, item_type_id, location_id, last_seen_at DESC);
                  CREATE INDEX IF NOT EXISTS ix_observed_orders_slice
                      ON observed_orders (server_id, location_id, source, auction_type,
                                          quality_level, enchantment_level, item_type_id, last_seen_at DESC);",
             )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Run one migration step, retrying `SQLITE_BUSY` a bounded number of
+    /// times (each retry re-runs the whole step, so a transaction that failed
+    /// half-way is rolled back first). A non-busy failure is logged with
+    /// `migration_index_failed` and returned, leaving the previous schema and
+    /// indexes intact so the next `Store::open` can retry.
+    fn migrate_with_busy_retry(
+        &self,
+        step: &'static str,
+        mut run: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let mut attempt = 0u32;
+        loop {
+            match run() {
+                Ok(()) => return Ok(()),
+                Err(error) if error.is_busy() && attempt < MIGRATION_BUSY_RETRIES => {
+                    attempt += 1;
+                    tracing::warn!(step, attempt, message = "migration_busy_retry",);
+                    std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
+                }
+                Err(error) => {
+                    tracing::error!(
+                        step,
+                        busy = error.is_busy(),
+                        error = %error,
+                        message = "migration_index_failed",
+                    );
+                    return Err(error);
+                }
+            }
         }
-        // Only write `schema_version` when it differs: every `Store::open` (each
-        // Best fetch, each sync pass) would otherwise take a write lock just to
-        // upsert an unchanged value, contending with live capture.
-        if self.schema_version() != SCHEMA_VERSION {
-            self.conn.execute(
-                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![SCHEMA_VERSION.to_string()],
-            )?;
-        }
-        Ok(())
     }
 
     /// The effective `busy_timeout` on this connection, in milliseconds.
@@ -354,6 +468,17 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Whether a `meta` key exists without parsing its value (used to read the
+    /// pending count from the persisted cloud pass record without a COUNT).
+    pub fn has_meta(&self, key: &str) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+            params![key],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
     }
 
     /// Read a `meta` value, if present.
@@ -495,22 +620,23 @@ impl Store {
                 [],
             )?;
         }
+        bump_data_version(&tx, orders_touched > 0 || inserted > 0)?;
         tx.commit()?;
         Ok(inserted)
     }
 
-    /// Latest order for each order id for `item_type_id`, optionally filtered by
-    /// location, sorted by ascending unit price.
+    /// Latest observation per order id for `item_type_id`, optionally filtered
+    /// by location, sorted by ascending unit price.
     ///
     /// Accepts both the bare item id (`T6_X`) and the enchanted form stored for
     /// captured orders (`T6_X@3`); see [`item_match_pattern`].
     ///
-    /// Each `(location, side, quality, enchantment)` slice resolves to its
-    /// newest snapshot by `last_seen_at` (local and cloud rows compete in the
-    /// same slice, local winning ties; see [`Self::latest_orders_filtered`]). A market
-    /// query returns the whole listing for that slice, so rows the newest
-    /// snapshot dropped (sold/delisted) are gone — taking the per-order maximum
-    /// instead kept them alive as the cheapest price forever.
+    /// The slice is **additive** (Phase 1.5): every order id keeps its newest
+    /// observation (`last_seen_at`, local winning ties) and the rows of a
+    /// narrower snapshot are added to the wider listing instead of replacing
+    /// it. An order a later snapshot dropped ages out at the shared freshness
+    /// bound (`albion_rust_market::DEFAULT_MAX_LOCAL_AGE`); see
+    /// [`latest_orders_query`].
     pub fn latest_orders(
         &self,
         item_type_id: &str,
@@ -549,9 +675,10 @@ impl Store {
     /// `cloud`), so the Live table can be honest about showing local captures
     /// only. Local rows sort first when both are included.
     ///
-    /// This and [`Self::latest_orders_scoped`] are the same slice resolution
-    /// (see [`Self::latest_orders`]): a cloud row never supersedes a newer
-    /// local row for the same slice, and freshness is `last_seen_at`.
+    /// This and [`Self::latest_orders_scoped`] are the same additive slice
+    /// resolution (see [`Self::latest_orders`]): each order id resolves to its
+    /// newest observation, a cloud row never supersedes a newer local
+    /// observation of the same order, and freshness is `last_seen_at`.
     pub fn latest_orders_filtered_with_cloud(
         &self,
         item_query: Option<&str>,
@@ -591,28 +718,113 @@ impl Store {
         Ok(locations)
     }
 
-    /// Cheap fingerprint of the data the desktop view reads: newest observed
-    /// timestamp and row count per table.
+    /// Monotonic counter bumped inside the same transaction as every write
+    /// (capture, cloud pull, migration), so a poll reads one `meta` row instead
+    /// of scanning the three observation tables (EF-1).
     ///
-    /// A poll can compare this against its previous value and skip the
-    /// `latest_orders_*` / `price_check` / search queries when nothing changed.
+    /// A database whose counter is missing (upgraded from schema 6) falls back
+    /// to the old fingerprint once, and the migration seeds the counter so the
+    /// fallback is not paid again while the schema version matches.
     ///
     /// `Err` means the read itself failed (typically `SQLITE_BUSY` while sync
     /// holds the writer lock). Callers must treat that as "unchanged" and keep
-    /// their last good fingerprint — never as `0`, which would flip the version
-    /// and force a full recompute on every poll.
+    /// their last good value — never as `0`, which would flip the version and
+    /// force a full recompute on every poll.
     pub fn data_version(&self) -> Result<i64> {
-        let version = self.conn.query_row(
-            "SELECT 31 * COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'orders_revision'), 0)
-                  + COALESCE((SELECT MAX(observed_at) FROM observed_orders), 0)
-                  + COALESCE((SELECT MAX(last_seen_at) FROM observed_orders), 0)
-                  + COALESCE((SELECT COUNT(*) FROM observed_orders), 0) * 7
-                  + COALESCE((SELECT COUNT(*) FROM observed_histories), 0) * 131
-                  + COALESCE((SELECT COUNT(*) FROM observed_gold), 0) * 3",
+        // One-row read (`SELECT value FROM meta WHERE key = ?`): no observation
+        // table is touched on the fast path. `optional()` turns only "no row"
+        // into `None`; a dropped meta table or a busy connection still errors.
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'data_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match stored {
+            Some(value) => value
+                .parse::<i64>()
+                .map_err(|error| {
+                    StoreError::Io(std::io::Error::other(format!("data_version: {error}")))
+                })
+                .or_else(|_| self.data_version_fallback()),
+            None => self.data_version_fallback(),
+        }
+    }
+
+    /// One poll's cheap change signals in a single read (EF-7 / 1.9): the
+    /// `data_version` counter and the monotonic `orders_revision`. Used by the
+    /// desktop poll so it does not open two statements per frame.
+    ///
+    /// Returns `(data_version, orders_revision)`. A missing counter falls back
+    /// to the fingerprinted `data_version`; a failed read is an `Err` so the
+    /// caller keeps its last good value instead of treating it as a change.
+    pub fn change_versions(&self) -> Result<(i64, i64)> {
+        let mut statement = self.conn.prepare(
+            "SELECT key, value FROM meta WHERE key IN ('data_version', 'orders_revision')",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut data_version = None;
+        let mut orders_revision = None;
+        for row in rows {
+            let (key, value) = row?;
+            let parsed = value.parse::<i64>().ok();
+            match key.as_str() {
+                "data_version" => data_version = parsed,
+                "orders_revision" => orders_revision = parsed,
+                _ => {}
+            }
+        }
+        let data_version = match data_version {
+            Some(value) => value,
+            None => self.data_version()?,
+        };
+        Ok((data_version, orders_revision.unwrap_or(0)))
+    }
+
+    /// Slow fingerprint used only for a database whose `data_version` counter
+    /// is absent (pre-schema-7). Kept so an upgrade never reports a bogus "no
+    /// change" before the counter is seeded.
+    fn data_version_fallback(&self) -> Result<i64> {
+        // Read each table separately so a dropped/unqueryable table surfaces as
+        // an error rather than as a partial fingerprint (a failed read must
+        // never look like "unchanged").
+        let revision: i64 = self.conn.query_row(
+            "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta
+                              WHERE key = 'orders_revision'), 0)",
             [],
             |row| row.get(0),
         )?;
-        Ok(version)
+        let orders_max_observed: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(observed_at), 0) FROM observed_orders",
+            [],
+            |row| row.get(0),
+        )?;
+        let orders_max_seen: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(last_seen_at), 0) FROM observed_orders",
+            [],
+            |row| row.get(0),
+        )?;
+        let orders_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM observed_orders", [], |row| row.get(0))?;
+        let histories_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM observed_histories", [], |row| {
+                    row.get(0)
+                })?;
+        let gold_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM observed_gold", [], |row| row.get(0))?;
+        Ok(31 * revision
+            + orders_max_observed
+            + orders_max_seen
+            + orders_count * 7
+            + histories_count * 131
+            + gold_count * 3)
     }
 
     /// The `orders_revision` meta counter: bumped inside the same transaction as
@@ -1007,17 +1219,35 @@ pub struct CloudPushGold {
 }
 
 /// Rows pulled from the shared cloud and written into the local store.
+///
+/// `inserted` counts rows that were new to the local store; `updated` counts
+/// rows that already existed and whose freshness was advanced by the pull
+/// (Phase 2). `orders` / `histories` / `gold` are the per-table `inserted`
+/// counts, kept so existing callers and the status line keep working.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CloudPulled {
     pub orders: usize,
     pub histories: usize,
     pub gold: usize,
+    pub orders_updated: usize,
+    pub histories_updated: usize,
+    pub gold_updated: usize,
 }
 
 impl CloudPulled {
     #[must_use]
-    pub fn total(&self) -> usize {
+    pub fn inserted(&self) -> usize {
         self.orders + self.histories + self.gold
+    }
+
+    #[must_use]
+    pub fn updated(&self) -> usize {
+        self.orders_updated + self.histories_updated + self.gold_updated
+    }
+
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.inserted() + self.updated()
     }
 }
 
@@ -1196,14 +1426,29 @@ impl Store {
         })
     }
 
-    /// Insert rows pulled from the shared cloud into the local tables.
+    /// Insert or refresh rows pulled from the shared cloud.
     ///
-    /// Idempotent: the existing unique snapshot indexes turn a re-pull into a
-    /// no-op, so a replayed pull (or a pull overlapping a push) never
-    /// duplicates. `source` is namespaced `cloud:<device>` so pulled rows are
-    /// distinguishable from local captures and excluded from future pushes.
+    /// **Phase 2 (RC-5 / RC-11) — an upsert, not an insert-ignore.**
     ///
-    /// Returns the number of rows actually written per table.
+    /// - Orders: unique on `(server_id, snapshot_hash, order_id)`. On conflict
+    ///   the existing row is refreshed: `last_seen_at = MAX(last_seen_at,
+    ///   excluded.last_seen_at)` and `observed_at = MIN(observed_at,
+    ///   excluded.observed_at)` (freshness moves forward, the first-seen
+    ///   capture time is kept). The existing row's `source` is **never**
+    ///   rewritten, so a local capture keeps its `offers` source and a pulled
+    ///   copy stays `cloud:<device>:<orig>` (excluded from future pushes).
+    /// - Histories: unique on `(server_id, snapshot_hash, ts)`; on conflict
+    ///   `observed_at = MAX(observed_at, excluded.observed_at)`.
+    /// - Gold: unique on `(server_id, ts)`; on conflict
+    ///   `observed_at = MAX(observed_at, excluded.observed_at)` and the price is
+    ///   kept from the row with the newer observation (`E3.7`), so a partner's
+    ///   fresher gold is not hidden behind a stale local one.
+    ///
+    /// Rows pulled from the cloud are recorded in `cloud_pulled_histories` /
+    /// `cloud_pulled_gold` so they are not pushed back.
+    ///
+    /// Returns [`CloudPulled`] with `inserted` and `updated` tracked
+    /// separately per table.
     ///
     /// Rows are written in chunks of [`CLOUD_PULL_CHUNK`] per transaction so a
     /// first sync (tens of thousands of partner rows) never holds SQLite's
@@ -1222,29 +1467,75 @@ impl Store {
             let tx = self.conn.transaction()?;
             {
                 let mut statement = tx.prepare(
-                    "INSERT OR IGNORE INTO observed_orders (
+                    "INSERT INTO observed_orders (
                         observed_at, server_id, order_id, item_type_id, item_group_type_id,
                         location_id, quality_level, enchantment_level, unit_price_silver,
                         amount, auction_type, expires, source, snapshot_hash, last_seen_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?1)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?1)
+                    ON CONFLICT(server_id, snapshot_hash, order_id) DO UPDATE SET
+                        last_seen_at = MAX(observed_orders.last_seen_at, excluded.last_seen_at),
+                        observed_at = MIN(observed_orders.observed_at, excluded.observed_at)",
                 )?;
                 for order in chunk {
-                    pulled.orders += statement.execute(params![
-                        order.observed_at,
-                        order.server_id,
-                        order.order_id,
-                        order.item_type_id,
-                        order.item_group_type_id,
-                        order.location_id,
-                        order.quality_level,
-                        order.enchantment_level,
-                        order.unit_price_silver,
-                        order.amount,
-                        order.auction_type,
-                        order.expires,
-                        order.source,
-                        order.snapshot_hash,
-                    ])?;
+                    // Before this row lands, check whether the pull actually
+                    // raises the existing row's freshness. A re-pull of the
+                    // same snapshot is a no-op (not counted); `INSERT OR
+                    // IGNORE`'s `changes()` convention does not distinguish
+                    // "inserted" from "updated", so we look up first.
+                    let existing: Option<i64> = tx
+                        .query_row(
+                            "SELECT last_seen_at FROM observed_orders
+                             WHERE server_id = ?1 AND snapshot_hash = ?2 AND order_id = ?3",
+                            params![order.server_id, order.snapshot_hash, order.order_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match existing {
+                        None => {
+                            statement.execute(params![
+                                order.observed_at,
+                                order.server_id,
+                                order.order_id,
+                                order.item_type_id,
+                                order.item_group_type_id,
+                                order.location_id,
+                                order.quality_level,
+                                order.enchantment_level,
+                                order.unit_price_silver,
+                                order.amount,
+                                order.auction_type,
+                                order.expires,
+                                order.source,
+                                order.snapshot_hash,
+                            ])?;
+                            pulled.orders += 1;
+                        }
+                        Some(last_seen_at) => {
+                            // This is the same order + snapshot already local.
+                            // The pull refreshes its freshness only when it is
+                            // genuinely newer; an identical re-pull is a no-op
+                            // and must not be counted as an update.
+                            if order.observed_at > last_seen_at {
+                                statement.execute(params![
+                                    order.observed_at,
+                                    order.server_id,
+                                    order.order_id,
+                                    order.item_type_id,
+                                    order.item_group_type_id,
+                                    order.location_id,
+                                    order.quality_level,
+                                    order.enchantment_level,
+                                    order.unit_price_silver,
+                                    order.amount,
+                                    order.auction_type,
+                                    order.expires,
+                                    order.source,
+                                    order.snapshot_hash,
+                                ])?;
+                                pulled.orders_updated += 1;
+                            }
+                        }
+                    }
                 }
             }
             tx.commit()?;
@@ -1253,10 +1544,12 @@ impl Store {
             let tx = self.conn.transaction()?;
             {
                 let mut history_statement = tx.prepare(
-                    "INSERT OR IGNORE INTO observed_histories (
+                    "INSERT INTO observed_histories (
                         observed_at, server_id, albion_id, location_id, quality_level,
                         timescale, item_amount, silver_amount, ts, snapshot_hash
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    ON CONFLICT(server_id, snapshot_hash, ts) DO UPDATE SET
+                        observed_at = MAX(observed_histories.observed_at, excluded.observed_at)",
                 )?;
                 let mut marker_statement = tx.prepare(
                     "INSERT OR IGNORE INTO cloud_pulled_histories (
@@ -1264,18 +1557,48 @@ impl Store {
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?;
                 for history in chunk {
-                    pulled.histories += history_statement.execute(params![
-                        history.observed_at,
-                        history.server_id,
-                        history.albion_id,
-                        history.location_id,
-                        history.quality_level,
-                        history.timescale,
-                        history.item_amount,
-                        history.silver_amount,
-                        history.timestamp,
-                        history.snapshot_hash,
-                    ])?;
+                    let existing: Option<i64> = tx
+                        .query_row(
+                            "SELECT observed_at FROM observed_histories
+                             WHERE server_id = ?1 AND snapshot_hash = ?2 AND ts = ?3",
+                            params![history.server_id, history.snapshot_hash, history.timestamp],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match existing {
+                        None => {
+                            history_statement.execute(params![
+                                history.observed_at,
+                                history.server_id,
+                                history.albion_id,
+                                history.location_id,
+                                history.quality_level,
+                                history.timescale,
+                                history.item_amount,
+                                history.silver_amount,
+                                history.timestamp,
+                                history.snapshot_hash,
+                            ])?;
+                            pulled.histories += 1;
+                        }
+                        Some(observed_at) => {
+                            if history.observed_at > observed_at {
+                                history_statement.execute(params![
+                                    history.observed_at,
+                                    history.server_id,
+                                    history.albion_id,
+                                    history.location_id,
+                                    history.quality_level,
+                                    history.timescale,
+                                    history.item_amount,
+                                    history.silver_amount,
+                                    history.timestamp,
+                                    history.snapshot_hash,
+                                ])?;
+                                pulled.histories_updated += 1;
+                            }
+                        }
+                    }
                     marker_statement.execute(params![
                         history.server_id,
                         history.albion_id,
@@ -1292,30 +1615,68 @@ impl Store {
             let tx = self.conn.transaction()?;
             {
                 let mut gold_statement = tx.prepare(
-                    "INSERT OR IGNORE INTO observed_gold (observed_at, server_id, ts, price)
-                     VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO observed_gold (observed_at, server_id, ts, price)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(server_id, ts) DO UPDATE SET
+                        observed_at = MAX(observed_gold.observed_at, excluded.observed_at),
+                        price = CASE
+                            WHEN excluded.observed_at > observed_gold.observed_at
+                            THEN excluded.price
+                            ELSE observed_gold.price
+                        END",
                 )?;
                 let mut marker_statement = tx.prepare(
                     "INSERT OR IGNORE INTO cloud_pulled_gold (server_id, ts) VALUES (?1, ?2)",
                 )?;
                 for point in chunk {
-                    pulled.gold += gold_statement.execute(params![
-                        point.observed_at,
-                        point.server_id,
-                        point.timestamp,
-                        point.price,
-                    ])?;
+                    let existing: Option<(i64, i64)> = tx
+                        .query_row(
+                            "SELECT observed_at, price FROM observed_gold
+                             WHERE server_id = ?1 AND ts = ?2",
+                            params![point.server_id, point.timestamp],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    match existing {
+                        None => {
+                            gold_statement.execute(params![
+                                point.observed_at,
+                                point.server_id,
+                                point.timestamp,
+                                point.price,
+                            ])?;
+                            pulled.gold += 1;
+                        }
+                        Some((observed_at, price)) => {
+                            if point.observed_at > observed_at
+                                || (point.observed_at == observed_at && point.price != price)
+                            {
+                                gold_statement.execute(params![
+                                    point.observed_at,
+                                    point.server_id,
+                                    point.timestamp,
+                                    point.price,
+                                ])?;
+                                pulled.gold_updated += 1;
+                            }
+                        }
+                    }
                     marker_statement.execute(params![point.server_id, point.timestamp])?;
                 }
             }
             tx.commit()?;
         }
-        if pulled.orders > 0 {
+        if pulled.orders > 0 || pulled.orders_updated > 0 {
             self.conn.execute(
                 "INSERT INTO meta (key, value) VALUES ('orders_revision', '1')
                  ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
                 [],
             )?;
+        }
+        if pulled.total() > 0 {
+            let tx = self.conn.transaction()?;
+            bump_data_version(&tx, true)?;
+            tx.commit()?;
         }
         Ok(pulled)
     }
@@ -1349,17 +1710,40 @@ fn map_order_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredOrder> {
     })
 }
 
-/// Shared snapshot-slice resolution for the latest-order queries.
+/// Bump the EF-1 monotonic `data_version` counter inside the caller's
+/// transaction. Takes `&Connection` (a `Transaction` derefs to it) so the
+/// increment commits atomically with the rows it describes — a poll can never
+/// observe new rows with an unchanged version.
+fn bump_data_version(conn: &Connection, touch: bool) -> Result<()> {
+    if !touch {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('data_version', '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Shared additive slice resolution for the latest-order queries (Phase 1.5 /
+/// RC-9).
 ///
-/// One "latest" slice per `(server, item, location, side, quality, enchant)`
-/// — deliberately **without** `source`, so a local capture and a cloud row for
-/// the same slice are the same slice and the newest `last_seen_at` wins instead
-/// of an older cloud row surviving beside a newer local one. Local rows win a
-/// tie (same `last_seen_at`), then the newer first capture.
+/// One row per `(item, location, side, quality, enchantment, order_id)`: the
+/// newest `last_seen_at` observation of that order, local winning a tie. A
+/// snapshot from a partner therefore **adds** its rows to the slice instead of
+/// replacing the whole slice — a narrow single-item query cannot erase a
+/// broader listing, and two players capturing the same market at nearly the
+/// same time both contribute.
 ///
-/// `item_filter` is a SQL predicate over `observed_orders` aliased as `o`
-/// (using only the named parameters it is given); it must constrain the
-/// `item_type_id` so callers can pass a base id, its `@N` form, or a pattern.
+/// The trade-off (1.5b): an order a later snapshot dropped (sold/delisted) is
+/// not removed from the slice; it ages out at the shared freshness bound
+/// (`albion_rust_market::DEFAULT_MAX_LOCAL_AGE`), which is also what
+/// `local_quotes_detailed` enforces.
+///
+/// `item_filter` is a SQL predicate over `observed_orders` (using only the
+/// named parameters it is given); it must constrain the `item_type_id` so the
+/// `ix_observed_orders_slice_rank` range scan can be used.
 fn latest_orders_query(item_filter: &str, extra_filter: &str, order_by: &str) -> String {
     format!(
         "SELECT o.order_id, o.item_type_id, o.item_group_type_id, o.location_id,
@@ -1369,18 +1753,18 @@ fn latest_orders_query(item_filter: &str, extra_filter: &str, order_by: &str) ->
              SELECT order_id, item_type_id, item_group_type_id, location_id, quality_level,
                     enchantment_level, unit_price_silver, amount, auction_type, expires,
                     source, observed_at, last_seen_at,
-                    DENSE_RANK() OVER (
+                    ROW_NUMBER() OVER (
                         PARTITION BY item_type_id, location_id, auction_type,
-                                     quality_level, enchantment_level
+                                     quality_level, enchantment_level, order_id
                         ORDER BY last_seen_at DESC,
                                  CASE WHEN source LIKE 'cloud%' THEN 1 ELSE 0 END ASC,
                                  observed_at DESC
-                    ) AS slice_rank
+                    ) AS order_rank
              FROM observed_orders
              WHERE {item_filter}
                {extra_filter}
          ) o
-         WHERE o.slice_rank = 1
+         WHERE o.order_rank = 1
          ORDER BY {order_by}"
     )
 }
@@ -1550,22 +1934,29 @@ mod tests {
     }
 
     /// One order id can appear in a cloud row and in a local capture for the
-    /// same slice. The slice is resolved as a whole: when the local row is newer
-    /// the cloud row is gone (never shown beside it), and vice versa.
+    /// same slice (Phase 1.5: the slice is additive). A cloud row and a local
+    /// row for the *same* order id resolve to the newer observation (local
+    /// winning a tie); a cloud row for a different order id adds to the slice
+    /// instead of replacing it.
     #[test]
     fn cloud_row_never_supersedes_a_newer_local_row() {
         let mut store = Store::open_in_memory().expect("open");
+        // Same order id 1 in a cloud row (5 000) and a newer local capture
+        // (9 000): the local observation wins on every query path.
         let mut cloud = push_order(1, 5_000, "cloud:abc:offers");
         cloud.item_type_id = "T4_BAG".to_string();
         cloud.location_id = "4002".to_string();
         cloud.quality_level = 0;
         cloud.enchantment_level = 0;
+        cloud.unit_price_silver = 100;
+        cloud.snapshot_hash = "cloud-same-order".to_string();
         store.insert_cloud_rows(&[cloud], &[], &[]).unwrap();
         let mut local = sample(AuctionSource::Offers, "h-local");
         let Observation::MarketOrders(snapshot) = &mut local else {
             panic!("expected orders");
         };
         snapshot.orders.truncate(1);
+        snapshot.orders[0].id = 1;
         snapshot.orders[0].location_id = Some("4002".to_string());
         snapshot.orders[0].quality_level = Some(0);
         snapshot.orders[0].enchantment_level = Some(0);
@@ -1584,7 +1975,7 @@ mod tests {
                     .map(|order| (order.order_id, order.source.as_str(), order.last_seen_at))
                     .collect::<Vec<_>>(),
                 vec![(1, "offers", 9_000)],
-                "the newer local slice replaces the older cloud one"
+                "the newer local observation of the same order wins"
             );
         }
         let filtered = store
@@ -1599,19 +1990,24 @@ mod tests {
             "the Live snapshot uses the same collision rule"
         );
 
-        // Now a fresher cloud observation of the same slice wins everywhere.
-        let mut newer_cloud = push_order(3, 12_000, "cloud:abc:offers");
-        newer_cloud.item_type_id = "T4_BAG".to_string();
-        newer_cloud.location_id = "4002".to_string();
-        newer_cloud.quality_level = 0;
-        newer_cloud.enchantment_level = 0;
-        newer_cloud.snapshot_hash = "cloud-newer".to_string();
-        store.insert_cloud_rows(&[newer_cloud], &[], &[]).unwrap();
+        // A cloud order id the local capture never saw is *added* to the slice
+        // (additive, RC-9), not hidden behind the local one.
+        let mut other_cloud = push_order(3, 12_000, "cloud:abc:offers");
+        other_cloud.item_type_id = "T4_BAG".to_string();
+        other_cloud.location_id = "4002".to_string();
+        other_cloud.quality_level = 0;
+        other_cloud.enchantment_level = 0;
+        other_cloud.snapshot_hash = "cloud-other-order".to_string();
+        store.insert_cloud_rows(&[other_cloud], &[], &[]).unwrap();
         let orders = store.latest_orders_scoped("T4_BAG", 0, 0).unwrap();
-        assert_eq!(orders.len(), 1);
-        assert_eq!(orders[0].source, "cloud:abc:offers");
-        assert_eq!(orders[0].order_id, 3);
-        assert_eq!(orders[0].last_seen_at, 12_000);
+        assert_eq!(
+            orders
+                .iter()
+                .map(|order| (order.order_id, order.source.as_str(), order.last_seen_at))
+                .collect::<Vec<_>>(),
+            vec![(1, "offers", 9_000), (3, "cloud:abc:offers", 12_000)],
+            "a partner's different order adds to the slice"
+        );
     }
 
     /// Phase 4 regression lock: a cloud row and a local row for the same slice
@@ -2163,11 +2559,14 @@ mod tests {
         assert_eq!(item_match_pattern("T6_A@x"), "T6\\_A@x@%");
     }
 
-    /// A market snapshot lists the whole city listing for one side, so the
-    /// newest snapshot replaces the previous one: offers it no longer contains
-    /// (sold or delisted) must not survive as the cheapest price.
+    /// Phase 1.5 / RC-9: two observations of the same slice are additive. A
+    /// later snapshot does not erase an order it no longer lists (the trade-off
+    /// is a bounded-staleness window at
+    /// `albion_rust_market::DEFAULT_MAX_LOCAL_AGE`); each order id keeps its
+    /// newest `last_seen_at`, so an order still listed is refreshed while a
+    /// dropped one is kept at its old age until the bound hides it.
     #[test]
-    fn newest_snapshot_replaces_the_previous_listing() {
+    fn additive_slice_keeps_every_order_and_refreshes_the_still_listed_ones() {
         let snapshot = |hash: &str, orders: Vec<MarketOrder>| {
             Observation::MarketOrders(MarketOrdersObservation {
                 source: AuctionSource::Offers,
@@ -2215,9 +2614,14 @@ mod tests {
         assert_eq!(
             orders
                 .iter()
-                .map(|order| (order.order_id, order.unit_price_silver))
+                .map(|order| (order.order_id, order.unit_price_silver, order.last_seen_at))
                 .collect::<Vec<_>>(),
-            vec![(2, 2_700_000), (3, 3_840_000)]
+            vec![
+                (1, 2_660_000, 1_000),
+                (2, 2_700_000, 2_000),
+                (3, 3_840_000, 2_000)
+            ],
+            "the slice is additive: order 1 stays, order 2 is refreshed by the newer snapshot"
         );
         assert_eq!(
             store
@@ -2228,7 +2632,51 @@ mod tests {
         );
         assert_eq!(
             store.latest_orders_scoped("T4_RELIC", 1, 0).unwrap().len(),
-            2
+            3
+        );
+    }
+
+    /// Phase 1.5b: the bounded-staleness trade-off is enforced by the market
+    /// layer's age cutoff on `last_seen_at` (the store slice is additive).
+    #[test]
+    fn a_dropped_order_keeps_its_old_last_seen_at_for_the_age_cutoff() {
+        let snapshot = |hash: &str, orders: Vec<MarketOrder>| {
+            Observation::MarketOrders(MarketOrdersObservation {
+                source: AuctionSource::Offers,
+                server_id: None,
+                location_id: "1002".to_string(),
+                context: None,
+                snapshot_hash: hash.to_string(),
+                orders,
+            })
+        };
+        let offer = |id: i64, price: i64| MarketOrder {
+            id,
+            item_type_id: "T4_RELIC".to_string(),
+            location_id: Some("1002".to_string()),
+            quality_level: Some(1),
+            enchantment_level: Some(0),
+            unit_price_silver: price,
+            amount: 1,
+            auction_type: "offer".to_string(),
+            ..MarketOrder::default()
+        };
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_observations(&[snapshot("old", vec![offer(1, 100)])], 1_000)
+            .unwrap();
+        store
+            .insert_observations(&[snapshot("new", vec![offer(2, 200)])], 2_000)
+            .unwrap();
+
+        let orders = store.latest_orders_scoped("T4_RELIC", 1, 0).unwrap();
+        assert_eq!(
+            orders
+                .iter()
+                .map(|order| (order.order_id, order.last_seen_at))
+                .collect::<Vec<_>>(),
+            vec![(1, 1_000), (2, 2_000)],
+            "the dropped order keeps the age the freshness cutoff uses to hide it"
         );
     }
 
@@ -2440,17 +2888,149 @@ mod tests {
         assert_eq!(store.busy_timeout_ms(), BUSY_TIMEOUT_MS);
     }
 
+    /// EF-1 / 1.8: `data_version` is a single `meta` row read, so a dropped
+    /// observation table no longer affects it; a store whose `meta` table is
+    /// gone (or unreadable) must still surface as `Err`, never a bogus 0.
     #[test]
     fn data_version_returns_err_instead_of_zero_when_the_read_fails() {
         let store = Store::open_in_memory().expect("open");
-        store
-            .conn
-            .execute_batch("DROP TABLE observed_histories")
-            .unwrap();
+        store.conn.execute_batch("DROP TABLE meta").unwrap();
         assert!(
             store.data_version().is_err(),
             "a failed read must surface as Err, never as a bogus 0"
         );
+    }
+
+    /// EF-1 / 1.8: `data_version` reads one `meta` row; `EXPLAIN QUERY PLAN`
+    /// for the fast path must be a `SEARCH meta USING INDEX` and touch no
+    /// observation table.
+    #[test]
+    fn data_version_is_a_single_row_read() {
+        let mut store = Store::open_in_memory().expect("open");
+        let plan = explain_query_plan(&store, "SELECT value FROM meta WHERE key = 'data_version'");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX") || step.contains("USING PRIMARY KEY")),
+            "data_version must be an index lookup, got {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("observed_")),
+            "data_version must not touch an observation table: {plan:?}"
+        );
+        // And it moves when a write happens (both a capture and a pull).
+        let before = store.data_version().unwrap();
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1_000)
+            .unwrap();
+        let after_capture = store.data_version().unwrap();
+        assert!(after_capture > before);
+        store
+            .insert_cloud_rows(&[push_order(1, 2_000, "cloud:abc:offers")], &[], &[])
+            .unwrap();
+        assert!(store.data_version().unwrap() > after_capture);
+        // An unrelated meta write does not move the counter.
+        let steady = store.data_version().unwrap();
+        store.set_meta("last_character", "Hero").unwrap();
+        assert_eq!(store.data_version().unwrap(), steady);
+    }
+
+    /// EF-7 / 1.9: `change_versions` returns both counters in one read, and
+    /// they stay in step with the individual accessors.
+    #[test]
+    fn change_versions_returns_both_counters_in_one_read() {
+        let mut store = Store::open_in_memory().expect("open");
+        let (version, revision) = store.change_versions().unwrap();
+        assert_eq!(version, store.data_version().unwrap());
+        assert_eq!(revision, store.orders_revision().unwrap());
+
+        store
+            .insert_observations(&[sample(AuctionSource::Offers, "h1")], 1_000)
+            .unwrap();
+        let (version_after, revision_after) = store.change_versions().unwrap();
+        assert!(version_after > version);
+        assert!(revision_after > revision);
+        assert_eq!(version_after, store.data_version().unwrap());
+        assert_eq!(revision_after, store.orders_revision().unwrap());
+
+        // The combined read is one statement over `meta`, no observation scan.
+        let plan = explain_query_plan(
+            &store,
+            "SELECT key, value FROM meta WHERE key IN ('data_version', 'orders_revision')",
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("observed_")),
+            "change_versions must not scan observation tables: {plan:?}"
+        );
+    }
+
+    /// EF-2 / 1.8: the push select and the pending count use the
+    /// `(server_id, observed_at)` index instead of scanning/temp-sorting.
+    #[test]
+    fn a_push_select_uses_the_server_time_index() {
+        let store = Store::open_in_memory().expect("open");
+        let push_plan = explain_query_plan(
+            &store,
+            "SELECT server_id, order_id, item_type_id, item_group_type_id, location_id,
+                    quality_level, enchantment_level, unit_price_silver, amount,
+                    auction_type, expires, source, observed_at, snapshot_hash
+             FROM observed_orders
+             WHERE server_id IN (2, 0) AND observed_at > 0 AND source NOT LIKE 'cloud%'
+             ORDER BY observed_at ASC LIMIT 5000",
+        );
+        assert!(
+            push_plan
+                .iter()
+                .any(|step| step.contains("ix_observed_orders_server_time")),
+            "push select must use the server/time index, got {push_plan:?}"
+        );
+        let pending_plan = explain_query_plan(
+            &store,
+            "SELECT COUNT(*) FROM observed_orders
+             WHERE server_id IN (2, 0) AND observed_at > 0 AND source NOT LIKE 'cloud%'",
+        );
+        assert!(
+            pending_plan
+                .iter()
+                .any(|step| step.contains("ix_observed_orders_server_time")),
+            "pending count must use the server/time index, got {pending_plan:?}"
+        );
+    }
+
+    /// EF-3 / 1.7: the additive slice query uses the rank index as a range
+    /// scan for an item id (the leading key of `ix_observed_orders_slice_rank`)
+    /// and no longer scans every order row.
+    #[test]
+    fn a_slice_query_uses_the_rank_index() {
+        let store = Store::open_in_memory().expect("open");
+        let sql = latest_orders_query(
+            "item_type_id = 'T4_BAG'",
+            "",
+            "o.unit_price_silver ASC, o.order_id ASC",
+        );
+        let plan = explain_query_plan(&store, &sql);
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH")
+                    && step.contains("ix_observed_orders_slice_rank")),
+            "slice query must range-scan the rank index, got {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.contains("SCAN observed_orders") && !step.contains("USING INDEX")),
+            "slice query must not full-scan observed_orders, got {plan:?}"
+        );
+    }
+
+    fn explain_query_plan(store: &Store, sql: &str) -> Vec<String> {
+        let mut statement = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare explain");
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("query plan");
+        rows.map(|row| row.expect("plan row")).collect()
     }
 
     #[test]
@@ -2575,5 +3155,422 @@ mod tests {
             "include_cloud=false excludes pulled rows"
         );
         assert_eq!(local.len(), 2);
+    }
+
+    /// Phase 2 / 2.1: a re-pull of the same snapshot refreshes `last_seen_at`
+    /// on the existing row instead of inserting a duplicate, and reports the
+    /// row as `updated` (not `inserted`).
+    #[test]
+    fn a_re_pulled_row_advances_last_seen_at_without_duplicating() {
+        let mut store = Store::open_in_memory().expect("open");
+        let first = store
+            .insert_cloud_rows(&[push_order(7, 900, "cloud:abc:offers")], &[], &[])
+            .unwrap();
+        assert_eq!((first.orders, first.orders_updated), (1, 0));
+
+        let mut later = push_order(7, 1_500, "cloud:abc:offers");
+        later.snapshot_hash = "h7".to_string();
+        let second = store.insert_cloud_rows(&[later], &[], &[]).unwrap();
+        assert_eq!(
+            (second.orders, second.orders_updated),
+            (0, 1),
+            "an existing snapshot with a newer stamp is an update, not an insert"
+        );
+
+        let rows: Vec<(i64, i64)> = store
+            .conn
+            .prepare("SELECT COUNT(*), MAX(last_seen_at) FROM observed_orders")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(rows, vec![(1, 1_500)], "no duplicate, freshness moved");
+        let observed: i64 = store
+            .conn
+            .query_row("SELECT observed_at FROM observed_orders", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            observed, 900,
+            "observed_at keeps the first-seen capture time (MIN)"
+        );
+    }
+
+    /// Phase 2 / 2.2 (RC-11): a pulled row that collides with a local row
+    /// keeps the local row's `source`; it never rewrites it to `cloud:*`.
+    #[test]
+    fn a_pulled_row_never_rewrites_a_local_rows_source() {
+        let mut store = Store::open_in_memory().expect("open");
+        let mut local = sample(AuctionSource::Offers, "h-local");
+        let Observation::MarketOrders(snapshot) = &mut local else {
+            panic!("expected orders");
+        };
+        snapshot.server_id = Some(albion_rust_core::ServerId::Asia);
+        snapshot.orders[0].id = 42;
+        snapshot.orders.truncate(1);
+        store.insert_observations(&[local], 1_000).unwrap();
+        let local_source: String = store
+            .conn
+            .query_row(
+                "SELECT source FROM observed_orders WHERE order_id = 42",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(local_source, "offers");
+
+        let partner = CloudPushOrder {
+            server_id: 2,
+            order_id: 42,
+            item_type_id: "T4_BAG".to_string(),
+            item_group_type_id: Some("T4_BAG".to_string()),
+            location_id: "3005".to_string(),
+            quality_level: 1,
+            enchantment_level: 0,
+            unit_price_silver: 100,
+            amount: 5,
+            auction_type: "offer".to_string(),
+            expires: None,
+            source: "cloud:def:offers".to_string(),
+            observed_at: 2_000,
+            snapshot_hash: "h-local".to_string(),
+        };
+        store.insert_cloud_rows(&[partner], &[], &[]).unwrap();
+        let kept_source: String = store
+            .conn
+            .query_row(
+                "SELECT source FROM observed_orders WHERE order_id = 42",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            kept_source, "offers",
+            "the existing local row keeps its own source"
+        );
+    }
+
+    /// Phase 2 / 2.4: a partner row for a city we never visited lands
+    /// unchanged (E2.6) and shows up in `latest_orders` for that city.
+    #[test]
+    fn a_partner_row_for_a_city_we_never_visited_lands_unchanged() {
+        let mut store = Store::open_in_memory().expect("open");
+        let mut partner = push_order(1, 900, "cloud:abc:offers");
+        partner.location_id = "4002".to_string();
+        partner.item_type_id = "T8_RELIC".to_string();
+        partner.item_group_type_id = Some("T8_RELIC".to_string());
+        partner.unit_price_silver = 9_900;
+        store.insert_cloud_rows(&[partner], &[], &[]).unwrap();
+
+        let orders = store.latest_orders("T8_RELIC", Some("4002")).unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].unit_price_silver, 9_900);
+        assert_eq!(orders[0].location_id, "4002");
+    }
+
+    /// Phase 2 / E3.7: re-pulling a gold point updates `observed_at` (and the
+    /// price when the pull is newer) instead of colliding with the unique
+    /// `(server, ts)` index.
+    #[test]
+    fn gold_re_pull_updates_observed_at_not_a_duplicate() {
+        let mut store = Store::open_in_memory().expect("open");
+        let first = CloudPushGold {
+            server_id: 2,
+            timestamp: 7,
+            price: 5_000,
+            observed_at: 800,
+        };
+        let inserted = store
+            .insert_cloud_rows(&[], &[], std::slice::from_ref(&first))
+            .unwrap();
+        assert_eq!((inserted.gold, inserted.gold_updated), (1, 0));
+
+        let newer = CloudPushGold {
+            observed_at: 1_200,
+            price: 5_200,
+            ..first
+        };
+        let updated = store
+            .insert_cloud_rows(&[], &[], std::slice::from_ref(&newer))
+            .unwrap();
+        assert_eq!((updated.gold, updated.gold_updated), (0, 1));
+
+        assert_eq!(store.gold_count(), 1, "no duplicate gold row");
+        let prices = store.gold_prices().unwrap();
+        assert_eq!(prices.len(), 1);
+        assert_eq!(prices[0].observed_at, 1_200, "freshness advanced");
+        assert_eq!(prices[0].price, 5_200, "the newer observation wins");
+
+        let older = CloudPushGold {
+            observed_at: 600,
+            price: 4_800,
+            ..first
+        };
+        let stale = store
+            .insert_cloud_rows(&[], &[], std::slice::from_ref(&older))
+            .unwrap();
+        assert_eq!(
+            (stale.gold, stale.gold_updated),
+            (0, 0),
+            "an older gold point is not an update"
+        );
+        let prices = store.gold_prices().unwrap();
+        assert_eq!(prices[0].observed_at, 1_200);
+        assert_eq!(prices[0].price, 5_200);
+    }
+
+    /// Phase 2 / E3.7: the same upsert rule for histories.
+    #[test]
+    fn history_re_pull_updates_observed_at_not_a_duplicate() {
+        let mut store = Store::open_in_memory().expect("open");
+        let history = CloudPushHistory {
+            server_id: 2,
+            albion_id: 5,
+            location_id: "3005".to_string(),
+            quality_level: 1,
+            timescale: 1,
+            item_amount: 3,
+            silver_amount: 900,
+            timestamp: 42,
+            snapshot_hash: "hh".to_string(),
+            observed_at: 700,
+        };
+        let first = store
+            .insert_cloud_rows(&[], std::slice::from_ref(&history), &[])
+            .unwrap();
+        assert_eq!((first.histories, first.histories_updated), (1, 0));
+
+        let newer = CloudPushHistory {
+            observed_at: 900,
+            ..history
+        };
+        let second = store
+            .insert_cloud_rows(&[], std::slice::from_ref(&newer), &[])
+            .unwrap();
+        assert_eq!((second.histories, second.histories_updated), (0, 1));
+        assert_eq!(store.history_count(), 1);
+        let history_rows = store.histories_for(5).unwrap();
+        assert_eq!(history_rows.len(), 1);
+        assert_eq!(history_rows[0].observed_at, 900);
+    }
+
+    /// Phase 2 / 2.3: a pulled row newer than the local capture wins the
+    /// additive slice for the same order id, while the local row stays in the
+    /// store (and in Live).
+    #[test]
+    fn a_newer_pulled_row_supersedes_an_older_local_row_in_the_slice() {
+        let mut store = Store::open_in_memory().expect("open");
+        let mut local = sample(AuctionSource::Offers, "h-local");
+        let Observation::MarketOrders(snapshot) = &mut local else {
+            panic!("expected orders");
+        };
+        snapshot.server_id = Some(albion_rust_core::ServerId::Asia);
+        snapshot.orders[0].id = 42;
+        snapshot.orders.truncate(1);
+        store.insert_observations(&[local], 1_000).unwrap();
+
+        let partner = CloudPushOrder {
+            server_id: 2,
+            order_id: 42,
+            item_type_id: "T4_BAG".to_string(),
+            item_group_type_id: Some("T4_BAG".to_string()),
+            location_id: "3005".to_string(),
+            quality_level: 0,
+            enchantment_level: 0,
+            unit_price_silver: 77,
+            amount: 9,
+            auction_type: "offer".to_string(),
+            expires: None,
+            source: "cloud:def:offers".to_string(),
+            observed_at: 2_000,
+            snapshot_hash: "h-partner".to_string(),
+        };
+        store.insert_cloud_rows(&[partner], &[], &[]).unwrap();
+
+        let orders = store.latest_orders("T4_BAG", Some("3005")).unwrap();
+        assert_eq!(orders.len(), 1, "one row per order id in the slice");
+        assert!(
+            orders[0].source.starts_with("cloud"),
+            "the newer partner row wins the slice, got {}",
+            orders[0].source
+        );
+        assert_eq!(orders[0].unit_price_silver, 77);
+
+        let local_only = store
+            .latest_orders_filtered_with_cloud(None, None, 100, false)
+            .unwrap();
+        assert_eq!(
+            local_only.len(),
+            1,
+            "the local capture is still in the DB and visible in Live"
+        );
+        assert_eq!(local_only[0].source, "offers");
+    }
+
+    /// Phase 2 / 2.1: `updated` is counted separately from `inserted` in a
+    /// mixed pull (one new order, one refreshed order).
+    #[test]
+    fn updated_counts_are_reported_separately_from_inserted() {
+        let mut store = Store::open_in_memory().expect("open");
+        store
+            .insert_cloud_rows(&[push_order(1, 500, "cloud:abc:offers")], &[], &[])
+            .unwrap();
+        let fresh = push_order(2, 600, "cloud:abc:offers");
+        let refreshed = push_order(1, 900, "cloud:abc:offers");
+        let pulled = store
+            .insert_cloud_rows(&[fresh, refreshed], &[], &[])
+            .unwrap();
+        assert_eq!(pulled.orders, 1, "only order 2 was new");
+        assert_eq!(pulled.orders_updated, 1, "order 1 was refreshed");
+        assert_eq!(pulled.inserted(), 1);
+        assert_eq!(pulled.updated(), 1);
+        assert_eq!(pulled.total(), 2);
+    }
+
+    /// Phase 5.4 / E4.9: the schema-6 index recreation runs in one transaction,
+    /// so a database whose `ix_observed_orders_slice` still references
+    /// `observed_at` migrates to the `last_seen_at` definition and both indexes
+    /// exist afterwards (no `no such index: ix_observed_orders_slice`).
+    #[test]
+    fn schema_6_index_recreation_is_atomic_and_leaves_both_indexes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "albion-rust-store-schema6-{}-{}.sqlite",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_file(&path);
+        // Build the schema-5 shape directly: `observed_orders` without
+        // `last_seen_at`, and both indexes on `observed_at` — exactly the state
+        // a partner's DB was in when the worker hit `no such index`.
+        {
+            let conn = Connection::open(&path).expect("create raw");
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE observed_orders (
+                     observed_at INTEGER NOT NULL,
+                     server_id INTEGER NOT NULL DEFAULT 0,
+                     order_id INTEGER NOT NULL,
+                     item_type_id TEXT NOT NULL,
+                     item_group_type_id TEXT,
+                     location_id TEXT NOT NULL,
+                     quality_level INTEGER NOT NULL,
+                     enchantment_level INTEGER NOT NULL,
+                     unit_price_silver INTEGER NOT NULL,
+                     amount INTEGER NOT NULL,
+                     auction_type TEXT NOT NULL,
+                     expires TEXT,
+                     source TEXT NOT NULL,
+                     snapshot_hash TEXT NOT NULL
+                 );
+                 CREATE UNIQUE INDEX ux_observed_orders_snapshot
+                     ON observed_orders (server_id, snapshot_hash, order_id);
+                 CREATE INDEX ix_observed_orders_order
+                     ON observed_orders (server_id, item_type_id, order_id, observed_at DESC);
+                 CREATE INDEX ix_observed_orders_item
+                     ON observed_orders (server_id, item_type_id, location_id, observed_at DESC);
+                 CREATE INDEX ix_observed_orders_slice
+                     ON observed_orders (server_id, location_id, source, auction_type,
+                                         quality_level, enchantment_level, item_type_id, observed_at DESC);
+                 INSERT INTO observed_orders (observed_at, server_id, order_id, item_type_id,
+                     location_id, quality_level, enchantment_level, unit_price_silver,
+                     amount, auction_type, source, snapshot_hash)
+                 VALUES (1234, 0, 1, 'T4_BAG', '3005', 0, 0, 500000, 1, 'offer', 'offers', 'h1');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).expect("migration must succeed");
+        assert_eq!(store.schema_version(), SCHEMA_VERSION);
+        for name in [
+            "ix_observed_orders_item",
+            "ix_observed_orders_slice",
+            "ix_observed_orders_slice_rank",
+        ] {
+            let sql: Option<String> = store
+                .conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap()
+                .flatten();
+            let sql = sql.unwrap_or_else(|| panic!("index {name} must exist after migration"));
+            assert!(
+                !sql.contains("observed_at"),
+                "{name} must be recreated on last_seen_at, got {sql}"
+            );
+        }
+        // The schema-7 push/pending index legitimately keys on `observed_at`.
+        let server_time: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params!["ix_observed_orders_server_time"],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+            .flatten();
+        assert!(
+            server_time
+                .as_deref()
+                .is_some_and(|sql| sql.contains("observed_at")),
+            "the server/time index must exist after migration"
+        );
+        // The backfill ran: the row's freshness is its observation stamp.
+        let orders = store.latest_orders("T4_BAG", None).unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].last_seen_at, 1234);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Phase 5.4 / E4.10: a database migrated by a newer build (schema version
+    /// above ours) is refused clearly instead of running older SQL against it.
+    #[test]
+    fn a_newer_schema_version_is_refused_clearly() {
+        let dir = std::env::temp_dir().join(format!(
+            "albion-rust-store-schema-newer-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_file(&dir);
+        {
+            let store = Store::open(&dir).expect("open");
+            store
+                .conn
+                .execute_batch(&format!(
+                    "UPDATE meta SET value = '{}' WHERE key = 'schema_version';",
+                    SCHEMA_VERSION + 1
+                ))
+                .unwrap();
+        }
+        let error = Store::open(&dir).expect_err("a newer schema must be refused");
+        match error {
+            StoreError::SchemaNewer { found, expected } => {
+                assert_eq!(found, SCHEMA_VERSION + 1);
+                assert_eq!(expected, SCHEMA_VERSION);
+            }
+            other => panic!("expected SchemaNewer, got {other:?}"),
+        }
+        // The refusal must not have written anything: the version stays newer.
+        let conn = Connection::open(&dir).expect("reopen raw");
+        let stored: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, (SCHEMA_VERSION + 1).to_string());
+        drop(conn);
+        let _ = std::fs::remove_file(&dir);
     }
 }

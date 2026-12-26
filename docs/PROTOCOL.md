@@ -194,14 +194,17 @@ time** from **freshness**:
   `last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`. Replaying the same
   snapshot is idempotent in row count but advances freshness; any write that
   touches an order row bumps `orders_revision`, which is what the view polls.
-- **One latest-orders slice.** `latest_orders*` all share one window function:
-  `DENSE_RANK` partitioned by `(item, location, side, quality, enchantment)`
-  — **not** by `source` and not by `server_id` — ordered by
-  `last_seen_at DESC`, local before `cloud%` on a tie, then `observed_at DESC`.
-  A local capture and a cloud row (see `docs/DEVIATIONS.md` "Shared cloud
-  sync") for the same slice are the same slice, so the newest observation wins
-  and the older cloud row is never shown beside a newer local capture. Live,
-  Price Checker and the Best local leg all read through this rule.
+- **Additive latest-orders slice.** `latest_orders*` all share one window
+  function: `ROW_NUMBER` partitioned by `(item, location, side, quality,
+  enchantment, order_id)` — **not** by `source` and not by `server_id` —
+  ordered by `last_seen_at DESC`, local before `cloud%` on a tie, then
+  `observed_at DESC`; only the rank 1 row per order survives. A local capture
+  and a cloud row (see `docs/DEVIATIONS.md` "Shared cloud sync") for the same
+  order compete for the newest `last_seen_at`, so the newer observation wins
+  per order while a narrow snapshot from a partner **adds** its rows instead of
+  replacing the slice. An order dropped by a later snapshot is not removed; it
+  ages out at the freshness bound (`DEFAULT_MAX_LOCAL_AGE`, 24 h). Live, Price
+  Checker and the Best local leg all read through this rule.
 - **Cross-tab contract.** `albion_rust_market::freshness_report()` compares
   the newest `last_seen_at` per `(canonical city, item, side)` across Live,
   Price Checker and the Best board; on divergence the newest timestamp wins,
@@ -242,7 +245,104 @@ CLI: `albion-rust upload <pcap> [--endpoint URL] [--server east] [--db PATH]
 [--dry-run] [--json PATH]`. `--dry-run` decodes and enqueues without touching the
 network; `--endpoint` targets a mock server (integration tests use it).
 
-## 9. Open questions
+## 9. Shared-cloud RPC contract (`cloud_ingest` / `cloud_pull`)
+
+`albion-rust-cloud` talks to two Supabase PostgREST RPCs with `sha256(password)`
+as `p_key` (the gate). The RPC bodies live outside this repo; the contract the
+client expects:
+
+- **`cloud_ingest`** takes `{ p_key, p_device, p_rows }` and returns
+  `{"ok":true,"orders":N,"histories":N,"gold":N}` — the number of rows it
+  actually stored per table. `ok:false` is a failed push. An older server that
+  returns only `{"ok":true}` is tolerated: the client advances optimistically
+  and marks the outcome **unverified** (`push_ack_unknown`), never verified.
+- **`cloud_pull`** takes `{ p_key, p_device, p_server, p_since, p_since_seq,
+  p_limit }` and returns `{ orders, histories, gold, next_seq }`. A Phase 3
+  server pages by the monotonic `ingest_seq` (`p_since_seq` → rows with
+  `ingest_seq > p_since_seq`, at most `p_limit` rows) and returns `next_seq`.
+  `p_since` (the legacy `observed_at` cursor) is still sent for servers that
+  predate seq paging; such a server ignores `p_since_seq`/`p_limit` and omits
+  `next_seq`, and the client falls back to one `observed_at > p_since` response.
+  Missing tables decode as empty. Each row carries the `device` stamped at
+  ingest.
+- **Device identity (Phase 1).** `p_key` (`sha256(password)`) stays the
+  gate/auth key. A separate per-install random `cloud_device_id` (UUID v4,
+  `meta` row `cloud_device_id`, generated once on first pass, marked by
+  `cloud_device_id_seeded = 1`) is sent as `p_device` on every ingest and pull;
+  the server stamps it into each row's `device` column. A pull filters a row as
+  our own echo when its `device` equals this install's id **or** the password
+  hash (the pre-Phase-1 stamp, so legacy rows and an old server keep working;
+  the sync worker logs each filtered echo as `pull_own_device_rows`).
+- **Server-side `device` stamp.** An upgraded `cloud_ingest` must use `p_device`
+  for `device` (not `p_key`); `cloud_pull` returns the stored `device`. A
+  pre-Phase-1 server that ignores `p_device` and stamps `p_key` still works:
+  every row is then the hash-shaped own-device, which the echo filter handles.
+- **Additive slices (Phase 1.5 / RC-9).** `latest_orders*` resolves one row per
+  `(item, location, side, quality, enchantment, order_id)` — the newest
+  `last_seen_at`, local winning a tie — instead of one snapshot per slice. A
+  partner's narrow single-item query therefore **adds** to the city listing
+  rather than replacing it, and two players capturing the same market at
+  nearly the same time both contribute. The trade-off is bounded staleness: an
+  order a later snapshot dropped is not removed; it ages out at the shared
+  freshness bound (`albion_rust_market::DEFAULT_MAX_LOCAL_AGE`, 24 h), which
+  `local_quotes_detailed` enforces on `last_seen_at`. The additive query is a
+  range scan on `ix_observed_orders_slice_rank` (schema 7), not a whole-table
+  scan.
+- **Watermarks** live in local `meta` per `(server, direction)`:
+  `cloud_push_watermark:<server>` and `cloud_pull_watermark:<server>`. The
+  legacy unsuffixed keys are read once as the seed for the active server and
+  rewritten; switching servers never inherits the old cursor.
+- **Push watermark** advances only over rows the server acknowledged
+  (`stored > 0`). A zero ack is a failed push; a partial ack advances only past
+  the stored prefix. Same-timestamp rows split by a batch boundary are carried
+  in `cloud_push_watermark:<server>:tie` and re-sent, so a snapshot never loses
+  its tail behind the exclusive `>` cursor.
+- **Pull watermark** advances only over rows the pull accepted; rows dropped as
+  our own echo advance only when the whole pull was ours, and duplicate-only
+  pulls never advance (the next pass re-reports them). Rows for another game
+  server are skipped and counted (`pull_rows_foreign_server`), not inserted.
+- **Monotonic pull cursor (Phase 3 / 3.2).** When the server returns `next_seq`,
+  the client advances `meta.cloud_pull_seq_watermark:<server>` to it after each
+  page's rows are inserted/upserted, and uses that as the next `p_since_seq`.
+  Because `ingest_seq` is server-assigned, a row whose `observed_at` is behind
+  the client's clock (RC-6 / E4.11) still arrives, and a replay of an
+  already-delivered page does not re-deliver its rows. The legacy
+  `cloud_pull_watermark:<server>` (`observed_at`) is untouched in seq mode so a
+  server that predates `p_since_seq` can still use it.
+- **Pagination (Phase 3.4 / E4.6).** The pull requests `p_limit =
+  CLOUD_PULL_PAGE` (500) rows per page and loops until a page is short
+  (`rows < p_limit`) or the server repeats the same `next_seq` twice
+  (`pull_page_stalled`, `warn`, loop stops; the cursor stays put for the next
+  pass). Each page is inserted in its own transaction, so memory is bounded by
+  one page and capture is not blocked while a large pull streams in
+  (`pull_page rows=… next_seq=…` logged per page).
+- **Pull is an upsert (Phase 2 / RC-5).** A pulled order that matches the unique
+  `(server_id, snapshot_hash, order_id)` index refreshes the existing row:
+  `last_seen_at = MAX(...)` and `observed_at = MIN(...)` (first-seen capture
+  time is kept, freshness moves). The existing row's `source` is never
+  rewritten, so a local capture stays `offers` and a pulled copy stays
+  `cloud:<device>:<orig>` (excluded from future pushes). Histories refresh
+  `observed_at = MAX(...)`; gold refreshes `observed_at = MAX(...)` and takes
+  the price of the newer observation. A pull that only refreshes existing rows
+  reports them as `updated`, counted separately from `inserted`.
+- **Pass record and `cloud status` (Phase 4).** The worker persists the last
+  five pass summaries as one bounded JSON value in `meta.cloud_last_passes`
+  (`<= 2 KB`); the status line, **Copy diagnostics** and
+  `albion-rust cloud status --last-passes` read that record and never re-run a
+  query per frame. The per-pass log line carries trigger/server/device,
+  push selected/stored/batches, pull returned/inserted/updated/own/dup/foreign,
+  both watermarks before/after and the duration; an empty pass logs at `debug`
+  with its exact reason.
+- **Local-only invariant (Phase 5.5).** With `[cloud] enabled = false` (or a
+  blank password) no cloud transport is built, no sync pass runs, no
+  `cloud_device_id` or watermark `meta` key is written, and no network call is
+  made.
+
+Phases 0–5 of `docs/CLOUD_SYNC_FIX_PLAN_2026-12-26.md` are landed; a server
+that still only understands the legacy `p_since` / no-count `cloud_ingest`
+contract keeps working through the fallback paths above.
+
+## 10. Open questions
 
 - Exact per-server swagger differences for Track A.
 - Fixture corpus: a real Windows capture (`pktmon` -> pcapng) now decodes

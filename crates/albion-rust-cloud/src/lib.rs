@@ -26,16 +26,21 @@ pub mod gateway;
 pub mod payload;
 pub mod sync;
 
-pub use client::{CloudError, SupabaseClient};
-pub use gateway::{Gate, GateState};
+pub use client::{CloudError, IngestAck, IngestOutcome, SupabaseClient};
+pub use gateway::{
+    DEVICE_ID_META_KEY, DEVICE_ID_SEEDED_META_KEY, Gate, GateState, device_key, new_device_id,
+};
 pub use payload::{
     CloudGold, CloudGoldRow, CloudHistory, CloudHistoryRow, CloudOrder, CloudOrderRow, CloudPull,
-    CloudRow, ROW_BATCH, chunks,
+    CloudRow, PushBatch, ROW_BATCH, chunks,
 };
 pub use sync::{
-    CloudTransport, STALL_WARN_PASSES, SupabaseTransport, SyncConfig, SyncError, SyncErrorKind,
-    SyncHandle, SyncOutcome, SyncStats, SyncWorker, Trigger, WorkerStatus, cloud_source,
-    pulled_rows, sync_once,
+    CLOUD_LAST_PASSES_KEEP, CLOUD_LAST_PASSES_KEY, CLOUD_LAST_PASSES_MAX_BYTES, CloudTransport,
+    DeviceIdentity, PassClock, PassRecord, PassReport, STALL_WARN_PASSES, SupabaseTransport,
+    SyncConfig, SyncError, SyncErrorKind, SyncHandle, SyncOutcome, SyncStats, SyncWorker, Trigger,
+    WorkerStatus, cloud_source, pass_record, persist_pass_record, pulled_rows,
+    pulled_rows_with_stats, read_last_passes, sync_once, sync_once_with_transport,
+    sync_once_with_transport_clock,
 };
 
 pub fn self_check() {

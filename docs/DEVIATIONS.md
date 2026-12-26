@@ -118,28 +118,66 @@ aggregated market rows between two clients (see README "Shared cloud").
    `device_key = sha256(password)` and the `cloud_*` RPCs compare it against
    `shared_devices.key_hash`; the raw password stays local and is redacted
    from `Debug` output and never logged.
-3. **Pulled rows are namespaced.** Rows fetched from the shared project are
-   stored with `source = "cloud:<device>:<original>"` and the push query
-   excludes `source LIKE 'cloud%'`, so the partner's rows round-trip once and
-   are never echoed back.
+3. **Pulled rows are namespaced, and a pull is an upsert, not an insert-ignore.**
+   Rows fetched from the shared project are stored with
+   `source = "cloud:<device>:<original>"` and the push query excludes
+   `source LIKE 'cloud%'`, so the partner's rows round-trip once and are never
+   echoed back. `insert_cloud_rows` is an upsert on
+   `(server_id, snapshot_hash, order_id)`: a re-pulled row refreshes the existing
+   row's `last_seen_at = MAX(...)` and keeps its first `observed_at` (`MIN(...)`),
+   so a PC that already captured the slice still benefits from a partner's
+   fresher observation. The existing row's `source` is never rewritten by a
+   pull, histories/gold follow the same "refresh, do not duplicate" rule, and
+   the result counts `inserted` and `updated` separately.
 4. **Plain-thread worker.** Sync runs on its own thread (never the
    capture/decode thread and never the egui thread), woken by store writes and
    a 60 s backstop tick, with independent push/pull watermarks in the store's
-   `meta` table.
-5. **Observability.** Every pass emits one log line: `info` when rows moved or a
-   watermark advanced (trigger, server, watermark before/after, rows selected,
-   pushed/pulled per table, duration) and `debug` when empty with the reason
+   `meta` table per `(server, direction)` (`cloud_push_watermark:<server>`,
+   `cloud_pull_watermark:<server>`, and the Phase 3 seq cursor
+   `cloud_pull_seq_watermark:<server>`). Switching game servers never inherits
+   the other server's cursor.
+5. **Per-install device identity.** Two PCs sharing a password would otherwise
+   derive the same `sha256(password)` and treat each other's rows as their own
+   echo. Each install now generates a random `cloud_device_id` (`meta`, UUID v4)
+   once and sends it as `p_device`; `p_key` remains the auth gate. A row is our
+   own echo only when its `device` matches this install's id or the legacy
+   password hash (so pre-upgrade rows and an old server keep working). The egress
+   result is N-player fan-out: every player's capture is visible to all others.
+6. **Slices resolve per order id, not per snapshot.** The Go client's market
+   slice assumed one snapshot per `(item, city, side)`; with N players writing
+   the shared cloud that would let any player's single-item query **erase** the
+   other players' whole-market snapshot. `latest_orders*` instead ranks per
+   `(item, location, side, quality, enchantment, order_id)` by
+   `last_seen_at DESC` (local winning a tie), so a partner's rows are additive
+   and only the newest observation of each order is shown. The explicit
+   trade-off is bounded staleness: an order a later snapshot dropped is not
+   removed immediately, it ages out at `DEFAULT_MAX_LOCAL_AGE` (24 h) on
+   `last_seen_at`.
+7. **Observability.** Every pass emits one log line: `info` when rows moved or a
+   watermark advanced (trigger, device, server, push selected/stored/batches,
+   push watermark before/after, pull returned/inserted/updated/own/dup/foreign,
+   pull watermark before/after, duration) and `debug` when empty with the reason
    (`no local rows newer than push watermark X`, `pull returned 0`, or a pull
    that was all own-device/duplicate). Failures log at `error` with a classified
    kind (`network`/`auth`/`server`/`store-busy`/`other`) and the failing step
-   (`open local store`, `push batch k/n`, `pull`, `insert pulled rows`).
-6. **Pending and freshness in the status line.** `Store::cloud_pending_counts`
+   (`open local store`, `push batch k/n`, `pull`, `insert pulled rows`). A push
+   that the server stored nothing of is a failed push (`push_ack_zero`), a
+   partial ack retries only the un-acked suffix, and the status line reports the
+   acknowledged (`ack`) count rather than the selected count.
+8. **Pending and freshness in the status line.** `Store::cloud_pending_counts`
    reports local rows newer than the push watermark, so "0 pushed" is
-   distinguishable from "0 pending". The status line shows pending rows (amber
-   while non-zero, never green), how long ago the last successful sync ran, and
-   when rows were last pushed; it escalates to red when a visit is stale
+   distinguishable from "0 pending". The status line is rendered from the last
+   persisted pass record (`meta.cloud_last_passes`, last 5) and shows pending
+   rows (amber while non-zero), `last ack` and `last row` ages, and the tone is
+   derived from rows moved rather than the pass returning `Open` (a 0/0 pass is
+   at best neutral, never green). It escalates to red when a visit is stale
    (`STALE_SYNC`) or a push stays stalled for `STALL_WARN_PASSES` passes. A
    failed push never advances the watermark, so the pending rows retry.
+9. **Pull cursor is server-assigned.** A monotonic `ingest_seq` cursor
+   (`p_since_seq` / `next_seq`, pages of 500) replaces the `observed_at`
+   watermark on upgraded servers, so a PC with a skewed clock cannot hide rows
+   behind a future timestamp; a server without the seq cursor still works
+   through the `observed_at` fallback.
 
 ## Distribution and installer
 
@@ -200,19 +238,21 @@ keep dedup but track freshness separately.
   Existing databases backfill `last_seen_at` from `observed_at` on upgrade.
   Any order write (new rows or an advanced `last_seen_at`) bumps
   `orders_revision`, which is what the desktop view polls for changes.
-- **One latest-orders slice rule.** `latest_orders`, `latest_orders_scoped`,
-  `latest_orders_for_item` and `latest_orders_filtered[_with_cloud]` all share
-  one window function: partition by
-  `(item, location, side, quality, enchantment)` — **without** `source` or
-  `server` — rank by `last_seen_at DESC`, local before `cloud%` on a tie, then
-  `observed_at`. A cloud row and a local row for the same slice therefore
-  compete; the older cloud row is gone instead of surviving beside a newer
-  local one, and a captured order is never duplicated across the server ids a
-  local and a pulled row carry. Live, Price Checker and the Best local leg all
-  read through this rule. `insert_observations` upserts on
-  `(server_id, snapshot_hash, order_id)`, so re-observation advances
-  `last_seen_at` without adding a row; `insert_cloud_rows` stays
-  `INSERT OR IGNORE` and does not advance freshness for a duplicate pull.
+- **One latest-orders slice rule (additive, per order).** `latest_orders`,
+  `latest_orders_scoped`, `latest_orders_for_item` and
+  `latest_orders_filtered[_with_cloud]` all share one window function:
+  `ROW_NUMBER` partitioned by
+  `(item, location, side, quality, enchantment, order_id)` — **without**
+  `source` or `server` — ordered by `last_seen_at DESC`, local before `cloud%`
+  on a tie, then `observed_at DESC`. A cloud row and a local row for the same
+  order compete for the newest observation; the other orders of the slice are
+  untouched, so a partner's narrow snapshot adds rows instead of replacing the
+  listing. Live, Price Checker and the Best local leg all read through this
+  rule, and an order dropped by a later snapshot is hidden only by the 24 h
+  freshness bound. `insert_observations` and `insert_cloud_rows` both upsert on
+  `(server_id, snapshot_hash, order_id)`, so re-observation or a re-pull
+  advances `last_seen_at` without adding a row (a pull that changes nothing is
+  reported as a duplicate, not an update).
 - **`DEFAULT_MAX_LOCAL_AGE` is 24 h**, not zero: a capture older than that is
   stale and the Best board reports it as a warning instead of presenting it as
   a live quote. `local_quotes_detailed` returns who was dropped and how old the

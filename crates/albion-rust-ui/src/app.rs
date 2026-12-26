@@ -647,21 +647,15 @@ impl App {
             ));
             return StorePoll::default();
         };
-        // A failed fingerprint read (typically SQLITE_BUSY while the sync worker
-        // or capture holds the writer lock) must not look like a new version:
-        // keep the last good one and let the next poll catch up.
-        let version = match store.data_version() {
-            Ok(value) => DataVersion(Some(value)),
+        // One meta read for both change counters (EF-7 / 1.9). A failed read
+        // (typically SQLITE_BUSY while the sync worker or capture holds the
+        // writer lock) must not look like a new version: keep the last good
+        // values and let the next poll catch up.
+        let (version, orders_revision) = match store.change_versions() {
+            Ok((version, revision)) => (DataVersion(Some(version)), revision),
             Err(error) => {
-                tracing::warn!(error = %error, "could not read the store data version");
-                self.data_version
-            }
-        };
-        let orders_revision = match store.orders_revision() {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(error = %error, "could not read the orders revision");
-                self.orders_revision.unwrap_or(0)
+                tracing::warn!(error = %error, "could not read the store change versions");
+                (self.data_version, self.orders_revision.unwrap_or(0))
             }
         };
         self.refresh_cheap();
@@ -1119,7 +1113,7 @@ impl App {
             }
         };
         let cloud = format!(
-            "{} (worker_running={}, passes={}, pending={} (o{} h{} g{}), stalled_passes={}, last_error_kind={}, last_error_step={}, last_success_at={}, last_pushed_at={})",
+            "{} (worker_running={}, passes={}, pending={} (o{} h{} g{}), stalled_passes={}, last_error_kind={}, last_error_step={}, last_success_at={}, last_pushed_at={})\n{}",
             self.cloud_status.line().0,
             self.cloud_status.worker_running,
             self.cloud_status.passes,
@@ -1137,6 +1131,10 @@ impl App {
                 .unwrap_or("none"),
             self.cloud_status.last_success_at.unwrap_or(0),
             self.cloud_status.last_pushed_at.unwrap_or(0),
+            self.cloud_status.diagnostics_block(
+                i64::from(self.config.server.numeric()),
+                albion_rust_cloud::builtin::SUPABASE_URL,
+            ),
         );
         let last_error = self
             .error
@@ -1398,6 +1396,7 @@ impl App {
         let color = match tone {
             CloudTone::Off => egui::Color32::GRAY,
             CloudTone::Waiting => waiting_color(),
+            CloudTone::Neutral => egui::Color32::from_gray(180),
             CloudTone::Ok => egui::Color32::LIGHT_GREEN,
             CloudTone::Warn => egui::Color32::from_rgb(0xE0, 0xC0, 0x40),
             CloudTone::Error => egui::Color32::LIGHT_RED,
@@ -1409,7 +1408,7 @@ impl App {
                 if ui
                     .small_button("Copy diagnostics")
                     .on_hover_text(
-                        "Copy the cloud status, last error and recent log lines for sharing in chat",
+                        "Copy the cloud status, last five passes, last error and recent log lines for sharing in chat",
                     )
                     .clicked()
                 {

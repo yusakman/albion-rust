@@ -14,12 +14,12 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use albion_rust_cloud::{
-    Gate, GateState, STALL_WARN_PASSES, SyncConfig, SyncErrorKind, SyncOutcome, SyncWorker,
-    WorkerStatus, sync_once,
+    CLOUD_LAST_PASSES_KEEP, Gate, GateState, PassRecord, STALL_WARN_PASSES, SyncConfig,
+    SyncErrorKind, SyncOutcome, SyncWorker, WorkerStatus, sync_once,
 };
 use albion_rust_core::ServerId;
 use albion_rust_core::config::CloudConfig;
-use albion_rust_store::CloudPending;
+use albion_rust_store::{CloudPending, Store};
 
 /// Retry/backstop interval for the background worker.
 const IDLE_TICK: Duration = Duration::from_secs(60);
@@ -37,6 +37,9 @@ type ManualResult = Result<SyncOutcome, String>;
 pub enum CloudTone {
     Off,
     Waiting,
+    /// Attached and healthy, but the last pass moved no rows (Phase 4.5 /
+    /// RC-14): never green, never an error either.
+    Neutral,
     Ok,
     Warn,
     Error,
@@ -66,8 +69,18 @@ pub struct CloudStatus {
     pub pending: CloudPending,
     /// Unix millis of the last pass that finished successfully.
     pub last_success_at: Option<i64>,
-    /// Unix millis of the last pass that actually pushed rows.
+    /// Unix millis of the last pass that actually pushed rows (acknowledged by
+    /// the server, Phase 4.4 / `E5.5`).
     pub last_pushed_at: Option<i64>,
+    /// Unix millis of the last pass with a *verified* non-zero push ack.
+    pub last_ack_at: Option<i64>,
+    /// Unix millis of the last pass whose pull inserted or updated a row
+    /// (Phase 4.2: "last row received Xs ago").
+    pub last_pull_landed_at: Option<i64>,
+    /// Last persisted pass summaries, newest last (Phase 4.3/4.8), read from
+    /// `meta.cloud_last_passes`. The status line and diagnostics render these
+    /// rather than re-running a query per frame.
+    pub last_passes: Vec<PassRecord>,
     /// Consecutive passes that saw pending rows but pushed none.
     pub stalled_passes: u32,
     /// Current unix millis when the snapshot was built, used for the "Xs ago"
@@ -77,6 +90,11 @@ pub struct CloudStatus {
 
 impl CloudStatus {
     /// The single status line shown under the cloud toggle.
+    ///
+    /// Phase 4.2/4.5: the numbers come from the last *persisted pass record*
+    /// (selected vs acknowledged, returned vs inserted/updated/own/dup), never
+    /// from the pass returning `Open`. A pass that moved no rows is at best
+    /// Neutral/Warn, never green (RC-14 / `E5.7`).
     #[must_use]
     pub fn line(&self) -> (String, CloudTone) {
         if !self.enabled {
@@ -136,24 +154,30 @@ impl CloudStatus {
                 CloudTone::Error,
             );
         }
-        let Some(outcome) = self.last_outcome else {
+        let Some(record) = self.last_passes.last().cloned() else {
             return (
                 "Shared cloud: waiting for first sync...".to_string(),
                 CloudTone::Waiting,
             );
         };
-        let stats = outcome.stats;
-        let since = self
+        self.record_line(&record)
+    }
+
+    /// Render the status line for one persisted pass record (Phase 4.2/4.5):
+    /// the words name what actually moved, and the tone is derived from rows
+    /// moved, not from the pass returning `Open`.
+    fn record_line(&self, record: &PassRecord) -> (String, CloudTone) {
+        let since = |at: Option<i64>| -> String {
+            at.map_or_else(
+                || "never".to_string(),
+                |at| format_since(((self.now - at).max(0) / 1000) as u64) + " ago",
+            )
+        };
+        let pass_at = (record.finished_at > 0).then_some(record.finished_at);
+        let stalled = self.stalled_passes >= STALL_WARN_PASSES;
+        let stale = self
             .last_success_at
-            .or_else(|| (outcome.finished_at > 0).then_some(outcome.finished_at))
-            .map_or_else(
-                || "just now".to_string(),
-                |at| format_since(((self.now - at).max(0) / 1000) as u64),
-            );
-        let pushed_at = self.last_pushed_at.map_or_else(
-            || "never".to_string(),
-            |at| format_since(((self.now - at).max(0) / 1000) as u64) + " ago",
-        );
+            .is_some_and(|at| self.now - at >= STALE_SYNC.as_millis() as i64);
         let pending = self.pending;
         let pending_text = if pending.total() > 0 {
             format!(
@@ -166,29 +190,74 @@ impl CloudStatus {
         } else {
             " · pending 0".to_string()
         };
-        let stalled = self.stalled_passes >= STALL_WARN_PASSES;
-        let stale = self
-            .last_success_at
-            .is_some_and(|at| self.now - at >= STALE_SYNC.as_millis() as i64);
-        let tone = if stalled || stale {
+
+        // Push wording (E5.1/E5.2): ack, not selected; a failed/unknown ack is
+        // named explicitly so "pushed" can never mean "selected".
+        let push_text = if record.push_failed {
+            format!(
+                "push selected {}, ack {} — server stored nothing",
+                record.push_selected, record.push_ack
+            )
+        } else if record.push_unverified {
+            format!(
+                "pushed {} (unverified)",
+                record.push_selected.max(record.push_ack)
+            )
+        } else {
+            format!("pushed {} (ack {})", record.push_ack, record.push_ack)
+        };
+
+        // Pull wording (E5.3/E5.4): returned vs inserted/updated/filtered.
+        let filtered = record.pull_own + record.pull_dup + record.pull_foreign;
+        let pull_text = if record.pull_returned == 0 {
+            "pulled 0 (returned 0)".to_string()
+        } else if record.pull_inserted + record.pull_updated == 0 {
+            format!(
+                "pull returned {}, all filtered (own {}, dup {})",
+                record.pull_returned, record.pull_own, record.pull_dup
+            )
+        } else if record.pull_updated > 0 {
+            format!(
+                "pulled {} (returned {}, inserted {}, updated {}, filtered {})",
+                record.pull_inserted + record.pull_updated,
+                record.pull_returned,
+                record.pull_inserted,
+                record.pull_updated,
+                filtered
+            )
+        } else {
+            format!(
+                "pulled {} (returned {}, inserted {})",
+                record.pull_inserted, record.pull_returned, record.pull_inserted
+            )
+        };
+
+        let mut line = format!(
+            "Shared cloud: last pass {} — {push_text} · {pull_text}{pending_text} · last ack {} · last row {}",
+            since(pass_at),
+            since(self.last_ack_at),
+            since(self.last_pull_landed_at),
+        );
+        if record.push_unverified {
+            line.push_str(" · push unverified (server has no ack counts)");
+        }
+
+        // RC-14 / E5.7: the tone comes from rows moved, never from the pass
+        // returning `Open`. A 0/0 pass is at best Neutral, never green.
+        let pulled_landed = record.pull_inserted + record.pull_updated;
+        let moved_rows = record.push_ack > 0 || pulled_landed > 0;
+        let tone = if stalled || stale || record.push_failed {
             CloudTone::Error
-        } else if pending.total() > 0 {
+        } else if pending.total() > 0
+            || (record.pull_returned > 0 && pulled_landed == 0)
+            || record.push_unverified
+        {
             CloudTone::Warn
+        } else if !moved_rows {
+            CloudTone::Neutral
         } else {
             CloudTone::Ok
         };
-        let mut line = format!(
-            "Shared cloud: last successful sync {since} ago — pushed {} (o{} h{} g{}) · pulled {} (o{} h{} g{}){pending_text} · pushed {}",
-            stats.pushed(),
-            stats.pushed_orders,
-            stats.pushed_histories,
-            stats.pushed_gold,
-            stats.pulled(),
-            stats.pulled_orders,
-            stats.pulled_histories,
-            stats.pulled_gold,
-            pushed_at,
-        );
         if stalled {
             line.push_str(&format!(
                 " · STALLED: {} passes with pending rows but nothing pushed",
@@ -198,6 +267,34 @@ impl CloudStatus {
             line.push_str(" · sync is stale");
         }
         (line, tone)
+    }
+
+    /// The diagnostics block for the last [`CLOUD_LAST_PASSES_KEEP`] passes
+    /// (Phase 4.3 / E5.6 / E5.8): device, server and endpoint header so two
+    /// PCs can be compared, then one line per pass with selected/stored/ack,
+    /// returned/inserted/updated and the watermark before→after for both
+    /// directions.
+    #[must_use]
+    pub fn diagnostics_block(&self, server: i64, endpoint: &str) -> String {
+        let device = self
+            .last_passes
+            .last()
+            .map_or("", |pass| pass.device.as_str());
+        let mut out = format!(
+            "device={device} server={server} endpoint={endpoint} passes={} ack_at={} pull_at={}",
+            self.passes,
+            self.last_ack_at.unwrap_or(0),
+            self.last_pull_landed_at.unwrap_or(0),
+        );
+        let start = self
+            .last_passes
+            .len()
+            .saturating_sub(CLOUD_LAST_PASSES_KEEP);
+        for pass in &self.last_passes[start..] {
+            out.push('\n');
+            out.push_str(&pass.line());
+        }
+        out
     }
 }
 
@@ -340,6 +437,7 @@ impl CloudController {
                 server: self.server,
                 timeout: REQUEST_TIMEOUT,
                 idle_tick: IDLE_TICK,
+                clock: albion_rust_cloud::PassClock::System,
             };
             match spawn(self.db_path.clone(), sync_config, gate) {
                 Ok(worker) => {
@@ -425,7 +523,7 @@ impl CloudController {
                 } else {
                     let stats = outcome.stats;
                     self.manual_result = Some(format!(
-                        "manual sync pushed {} (o{} h{} g{}) · pulled {} (o{} h{} g{})",
+                        "manual sync pushed {} (o{} h{} g{}) · pulled {} (o{} h{} g{}){}",
                         stats.pushed(),
                         stats.pushed_orders,
                         stats.pushed_histories,
@@ -434,6 +532,16 @@ impl CloudController {
                         stats.pulled_orders,
                         stats.pulled_histories,
                         stats.pulled_gold,
+                        if stats.pulled_updated() > 0 {
+                            format!(
+                                " (updated u{} h{} g{})",
+                                stats.pulled_orders_updated,
+                                stats.pulled_histories_updated,
+                                stats.pulled_gold_updated
+                            )
+                        } else {
+                            String::new()
+                        },
                     ));
                 }
             }
@@ -452,6 +560,11 @@ impl CloudController {
     }
 
     /// Cheap snapshot for the UI; never touches the network.
+    ///
+    /// Phase 4.9: the pending count and the last-pass record come from the
+    /// worker's in-memory copy when a worker is running, and from the persisted
+    /// `meta.cloud_last_passes` value when it is not (or has not yet run a
+    /// pass). Nothing here re-runs a pending COUNT per frame.
     #[must_use]
     pub fn status(&self, config: &CloudConfig) -> CloudStatus {
         let worker_status: WorkerStatus = match self.worker.as_ref() {
@@ -465,6 +578,26 @@ impl CloudController {
             .worker
             .as_ref()
             .is_some_and(|worker| worker.is_running());
+        let last_passes = if worker_status.last_passes.is_empty() {
+            read_persisted_passes(&self.db_path)
+        } else {
+            worker_status.last_passes.clone()
+        };
+        let pending = if worker_status.pending.total() > 0
+            || worker_status.last_outcome.is_some()
+            || last_passes.is_empty()
+        {
+            worker_status.pending
+        } else {
+            // No worker yet (e.g. right after launch, before the first pass):
+            // use the pending count from the last persisted pass record rather
+            // than running a COUNT on every UI frame.
+            CloudPending {
+                orders: last_passes.last().map_or(0, |pass| pass.pending),
+                histories: 0,
+                gold: 0,
+            }
+        };
         CloudStatus {
             enabled: config.enabled,
             password_set: !config.password.trim().is_empty(),
@@ -478,13 +611,26 @@ impl CloudController {
             manual_in_flight: self.manual_in_flight,
             manual_result: self.manual_result.clone(),
             passes: worker_status.passes,
-            pending: worker_status.pending,
+            pending,
             last_success_at: worker_status.last_success_at,
             last_pushed_at: worker_status.last_pushed_at,
+            last_ack_at: worker_status.last_ack_at,
+            last_pull_landed_at: worker_status.last_pull_landed_at,
+            last_passes,
             stalled_passes: worker_status.stalled_passes,
             now: albion_rust_core::clock::unix_millis(std::time::SystemTime::now()),
         }
     }
+}
+
+/// Read the persisted pass summaries from `meta.cloud_last_passes` (Phase
+/// 4.8/4.9), without touching the network. A missing/corrupt value reads as an
+/// empty list.
+fn read_persisted_passes(db_path: &std::path::Path) -> Vec<PassRecord> {
+    let Ok(store) = Store::open(db_path) else {
+        return Vec::new();
+    };
+    albion_rust_cloud::read_last_passes(&store)
 }
 
 #[cfg(test)]
@@ -576,10 +722,25 @@ mod tests {
             push_watermark_after: 0,
             changed: true,
         });
+        // Phase 4.2: the line reads the persisted pass record, not the raw
+        // outcome. Seed a matching record with a non-zero ack so this legacy
+        // assertion keeps its meaning (pushed 2 · pulled 3, green).
+        status.last_passes = vec![PassRecord {
+            trigger: "store-write".to_string(),
+            server: 2,
+            device: "device".to_string(),
+            finished_at: status.now,
+            push_selected: 2,
+            push_ack: 2,
+            pull_returned: 3,
+            pull_inserted: 3,
+            ..Default::default()
+        }];
         let (line, tone) = status.line();
         assert_eq!(tone, CloudTone::Ok);
         assert!(line.contains("pushed 2"));
         assert!(line.contains("pulled 3"));
+        assert!(line.contains("ack 2"), "ack is shown, not selected: {line}");
     }
 
     #[test]
@@ -761,6 +922,18 @@ mod tests {
         }
     }
 
+    /// A persisted pass record for the line tests: the shape the worker writes
+    /// (Phase 4.8), with `finished_at` set to `now`.
+    fn pass_record(now: i64) -> PassRecord {
+        PassRecord {
+            trigger: "store-write".to_string(),
+            server: 2,
+            device: "device-phase4".to_string(),
+            finished_at: now,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn pending_rows_turn_the_status_line_warn_and_not_ok() {
         let now = 1_000_000;
@@ -776,16 +949,19 @@ mod tests {
                 histories: 0,
                 gold: 0,
             },
+            last_passes: vec![pass_record(now)],
             ..CloudStatus::default()
         };
         let (line, tone) = status.line();
         assert_eq!(tone, CloudTone::Warn, "pending rows must not be green");
         assert!(line.contains("pending 4"));
-        assert!(line.contains("last successful sync"));
-        assert!(line.contains("pushed never"));
+        assert!(line.contains("last pass"));
+        assert!(line.contains("last ack never"));
 
+        // Phase 4.5 / RC-14: clearing pending makes a 0/0 pass Neutral, still
+        // never green (a pass that moved no rows is not a success).
         status.pending = CloudPending::default();
-        assert_eq!(status.line().1, CloudTone::Ok);
+        assert_eq!(status.line().1, CloudTone::Neutral);
     }
 
     #[test]
@@ -803,6 +979,7 @@ mod tests {
                 ..CloudPending::default()
             },
             stalled_passes: STALL_WARN_PASSES,
+            last_passes: vec![pass_record(now)],
             ..CloudStatus::default()
         };
         let (line, tone) = status.line();
@@ -815,6 +992,223 @@ mod tests {
         let (line, tone) = status.line();
         assert_eq!(tone, CloudTone::Error);
         assert!(line.contains("stale"));
+    }
+
+    /// E5.2: the status line reports the ack, not the selected count.
+    #[test]
+    fn status_line_reports_ack_not_selected() {
+        let now = 1_000_000;
+        let status = CloudStatus {
+            enabled: true,
+            password_set: true,
+            gate: Some(GateState::Open),
+            last_success_at: Some(now),
+            last_ack_at: Some(now),
+            now: now + 4_000,
+            last_passes: vec![PassRecord {
+                push_selected: 12,
+                push_ack: 12,
+                push_batches: 1,
+                finished_at: now,
+                ..pass_record(now)
+            }],
+            ..CloudStatus::default()
+        };
+        let (line, tone) = status.line();
+        assert_eq!(tone, CloudTone::Ok, "a verified ack is green");
+        assert!(line.contains("pushed 12 (ack 12)"), "line: {line}");
+        assert!(!line.contains("pushed 12 (o"), "never the selected wording");
+    }
+
+    /// E5.1: push selected 12, ack 0 is an error, not "pushed 12".
+    #[test]
+    fn a_zero_ack_pass_produces_an_error_tone() {
+        let now = 1_000_000;
+        let status = CloudStatus {
+            enabled: true,
+            password_set: true,
+            gate: Some(GateState::Open),
+            now: now + 1_000,
+            last_passes: vec![PassRecord {
+                push_selected: 12,
+                push_ack: 0,
+                push_failed: true,
+                finished_at: now,
+                ..pass_record(now)
+            }],
+            ..CloudStatus::default()
+        };
+        let (line, tone) = status.line();
+        assert_eq!(tone, CloudTone::Error, "a zero ack must not be green");
+        assert!(
+            line.contains("push selected 12, ack 0 — server stored nothing"),
+            "line: {line}"
+        );
+    }
+
+    /// E5.3: a pull that returned rows but landed none is Warn, never green.
+    #[test]
+    fn a_filtered_pull_is_warn_not_ok() {
+        let now = 1_000_000;
+        let status = CloudStatus {
+            enabled: true,
+            password_set: true,
+            gate: Some(GateState::Open),
+            last_success_at: Some(now),
+            now: now + 1_000,
+            last_passes: vec![PassRecord {
+                pull_returned: 5,
+                pull_own: 4,
+                pull_dup: 1,
+                finished_at: now,
+                ..pass_record(now)
+            }],
+            ..CloudStatus::default()
+        };
+        let (line, tone) = status.line();
+        assert_eq!(tone, CloudTone::Warn, "filtered pull must not be green");
+        assert!(
+            line.contains("pull returned 5, all filtered (own 4, dup 1)"),
+            "line: {line}"
+        );
+    }
+
+    /// E5.4: an insert-only pull is green and names inserted/updated.
+    #[test]
+    fn a_pull_that_lands_rows_is_ok_and_names_inserted_and_updated() {
+        let now = 1_000_000;
+        let status = CloudStatus {
+            enabled: true,
+            password_set: true,
+            gate: Some(GateState::Open),
+            last_success_at: Some(now),
+            last_pull_landed_at: Some(now),
+            now: now + 2_000,
+            last_passes: vec![PassRecord {
+                pull_returned: 5,
+                pull_inserted: 2,
+                pull_updated: 1,
+                pull_own: 1,
+                pull_dup: 1,
+                finished_at: now,
+                ..pass_record(now)
+            }],
+            ..CloudStatus::default()
+        };
+        let (line, tone) = status.line();
+        assert_eq!(tone, CloudTone::Ok);
+        assert!(
+            line.contains("pulled 3 (returned 5, inserted 2, updated 1, filtered 2)"),
+            "line: {line}"
+        );
+        assert!(line.contains("last row 2s ago"), "line: {line}");
+    }
+
+    /// E5.7 / RC-14: a 0/0 pass that returned `Open` is not green.
+    #[test]
+    fn a_zero_zero_pass_is_not_green() {
+        let now = 1_000_000;
+        let status = CloudStatus {
+            enabled: true,
+            password_set: true,
+            gate: Some(GateState::Open),
+            last_success_at: Some(now),
+            last_outcome: Some(SyncOutcome {
+                stats: albion_rust_cloud::SyncStats::default(),
+                state: GateState::Open,
+                finished_at: now,
+                push_watermark_after: 0,
+                changed: false,
+            }),
+            now: now + 1_000,
+            last_passes: vec![pass_record(now)],
+            ..CloudStatus::default()
+        };
+        let (line, tone) = status.line();
+        assert_ne!(tone, CloudTone::Ok, "a 0/0 pass must never be green");
+        assert_eq!(tone, CloudTone::Neutral, "line: {line}");
+        assert!(line.contains("pushed 0 (ack 0)"), "line: {line}");
+        assert!(line.contains("pulled 0 (returned 0)"), "line: {line}");
+    }
+
+    /// E5.6 / E5.8: the diagnostics list the last five passes with device,
+    /// server and endpoint so two PCs can be compared.
+    #[test]
+    fn diagnostics_lists_last_five_passes() {
+        let now = 1_000_000;
+        let mut passes = Vec::new();
+        for index in 0..6i64 {
+            passes.push(PassRecord {
+                server: 2,
+                device: "device-phase4".to_string(),
+                finished_at: now + index * 1_000,
+                push_selected: 10 + index as usize,
+                push_ack: 10 + index as usize,
+                pull_returned: 1,
+                pull_inserted: 1,
+                ..pass_record(now)
+            });
+        }
+        let status = CloudStatus {
+            enabled: true,
+            password_set: true,
+            gate: Some(GateState::Open),
+            passes: 22,
+            last_ack_at: Some(now + 6_000),
+            last_pull_landed_at: Some(now + 6_000),
+            last_passes: passes,
+            now: now + 7_000,
+            ..CloudStatus::default()
+        };
+        let block = status.diagnostics_block(2, "https://example.invalid");
+        assert!(block.contains("device=device-phase4"), "block: {block}");
+        assert!(block.contains("server=2"), "block: {block}");
+        assert!(
+            block.contains("endpoint=https://example.invalid"),
+            "block: {block}"
+        );
+        let lines: Vec<&str> = block.lines().collect();
+        assert_eq!(lines.len(), 6, "header + last five passes, got {block}");
+        assert!(block.contains("selected=15 ack=15"), "block: {block}");
+        assert!(block.contains("wm 0->0"), "watermarks are named");
+        assert!(
+            block.contains("inserted=1 updated=0"),
+            "pull figures are named"
+        );
+    }
+
+    /// Phase 4.9: the status line reads the pending count from the persisted
+    /// pass record instead of running a pending query per frame.
+    #[test]
+    fn status_line_reads_pending_from_the_pass_record() {
+        let dir =
+            std::env::temp_dir().join(format!("albion-rust-ui-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tempdir");
+        let db_path = dir.join("observations.sqlite");
+        let record = PassRecord {
+            finished_at: 1_000,
+            pending: 7,
+            push_selected: 3,
+            push_ack: 0,
+            pull_returned: 0,
+            ..Default::default()
+        };
+        {
+            let store = Store::open(&db_path).expect("open");
+            store
+                .set_meta(
+                    albion_rust_cloud::CLOUD_LAST_PASSES_KEY,
+                    &serde_json::to_string(&vec![record.clone()]).unwrap(),
+                )
+                .unwrap();
+        }
+        let controller = CloudController::new(db_path.clone(), ServerId::Asia);
+        let status = controller.status(&cloud(true, "hunter2"));
+        assert_eq!(status.pending.total(), 7, "pending from the record");
+        assert_eq!(status.last_passes.len(), 1);
+        assert_eq!(status.last_passes[0].pending, 7);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
