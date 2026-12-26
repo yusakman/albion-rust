@@ -272,3 +272,34 @@ keep dedup but track freshness separately.
   is written as the `freshness:` line in **Copy diagnostics** (rendered by
   `albion_rust_core::logging::diagnostics`). A tab that has no row for a
   scope is not flagged — only a tab holding an older timestamp is.
+
+## Location tracking across city changes (2026-12-27)
+
+- **A folded zone id is display/attribution only.** Brecilien's hub (`5000`),
+  plaza (`5001`), bank (`5002`) and market (`5003`) zones — like `0006`/`0007`
+  for Thetford — are one city. Rows are stored under the raw id they were
+  captured with (upload fidelity), and every read path folds them through one
+  table (`albion_rust_market::locations::CITY_IDS` /
+  `albion_rust_albion::canonical_location`); `canonical_id` names the market
+  zone id to write when a single id is required. `albion-rust-albion`'s
+  known-market list and the market crate's table are pinned together by a test
+  so they cannot drift.
+- **A seeded location is never pinned.** A city restored from
+  `meta.last_location` on start is a seed: a decoded zone signal replaces it,
+  and `Location override` pins only when the operator types a value. Clearing
+  the field releases the pin so the decoded zone wins again. A decoded city
+  releases a pin as well, and the persisted `last_location_source` records
+  whether the shown city was decoded, seeded or pinned.
+- **Both zone signals use one parser.** `opGetGameServerByCluster` (bare zone
+  id) and `opChangeCluster`/`opClusterLocation` (`"<location>@<cluster>"`) accept
+  the same forms, including the `@` split.
+- **Connection state resets on a cluster or challenge change.** A zone signal
+  that moves the session (or a Photon packet identity change the Join-based
+  detection cannot see) clears the parser's partial fragment cache, the
+  dispatcher's request contexts and its dedup set. Pending snapshots that
+  predate the move are dropped, never re-labelled to the new city.
+- **Start is queued while the previous threads reap**, instead of silently
+  returning; the supervisor's restart backoff sleep polls the stop flag every
+  100 ms so Stop is not delayed up to 30 s. A decoder that keeps receiving
+  datagrams while storing no rows for 10 s is surfaced as a `capture_stalled`
+  warning and a red capture-bar line (not a green "running").

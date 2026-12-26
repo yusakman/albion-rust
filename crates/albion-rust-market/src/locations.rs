@@ -32,10 +32,33 @@ const CITY_IDS: &[(i64, &str)] = &[
     (3005, "Caerleon"),
     (3006, "Caerleon"),
     (5003, "Brecilien"),
+    (5002, "Brecilien"),
+    (5001, "Brecilien"),
+    (5000, "Brecilien"),
     (3003, "Black Market"),
     (3002, "Highland Cross"),
     (2002, "Steppe Cross"),
 ];
+
+/// Canonical market id for a city, used when a city must be written under one
+/// stable id (its market zone) so rows captured under the city hub, plaza or
+/// bank zone fold into the same additive slice.
+#[must_use]
+pub fn canonical_id(location_id: &str) -> String {
+    match city_name(location_id) {
+        Some("Brecilien") => "5003".to_string(),
+        Some("Black Market") => "3003".to_string(),
+        Some("Highland Cross") => "3002".to_string(),
+        Some("Steppe Cross") => "2002".to_string(),
+        Some("Thetford") => "0007".to_string(),
+        Some("Lymhurst") => "1002".to_string(),
+        Some("Bridgewatch") => "2004".to_string(),
+        Some("Martlock") => "3008".to_string(),
+        Some("Fort Sterling") => "4002".to_string(),
+        Some("Caerleon") => "3005".to_string(),
+        _ => location_id.to_string(),
+    }
+}
 
 /// Leading numeric id of a stored location id (`0007`, `7`, and `7-HellDen` all
 /// yield `7`), or `None` when the id does not start with ASCII digits.
@@ -117,6 +140,24 @@ mod tests {
         assert_eq!(city_name("4000"), Some("Fort Sterling"));
     }
 
+    /// Brecilien's hub (`5000`), plaza (`5001`), bank (`5002`) and market
+    /// (`5003`) zones are one city: every id folds to Brecilien and its market
+    /// zone id (`5003`) is the canonical write id.
+    #[test]
+    fn brecilien_hub_bank_and_market_ids_fold_to_one_city() {
+        assert_eq!(city_name("5000"), Some("Brecilien"));
+        assert_eq!(city_name("5001"), Some("Brecilien"));
+        assert_eq!(city_name("5002"), Some("Brecilien"));
+        assert_eq!(city_name("5003"), Some("Brecilien"));
+        assert!(is_known_market_id("5000"));
+        assert_eq!(canonical_location("5000"), canonical_location("5003"));
+        assert_eq!(canonical_id("5000"), "5003");
+        assert_eq!(canonical_id("5002"), "5003");
+        assert_eq!(canonical_id("5003"), "5003");
+        assert_eq!(canonical_id("0006"), "0007");
+        assert_eq!(canonical_id("4008"), "4008", "unknown ids stay raw");
+    }
+
     /// The bank/city-zone ids reported while a character is standing at a
     /// city bank (e.g. `0006` Bank of Thetford) are the same market as the
     /// city's market zone (`0007` Thetford Market).
@@ -147,7 +188,8 @@ mod tests {
     fn every_known_id_resolves_and_unknowns_do_not() {
         for id in [
             "0000", "0006", "0007", "1000", "1001", "1002", "2000", "2002", "2003", "2004", "3002",
-            "3003", "3004", "3005", "3006", "3007", "3008", "4000", "4001", "4002", "5003",
+            "3003", "3004", "3005", "3006", "3007", "3008", "4000", "4001", "4002", "5000", "5001",
+            "5002", "5003",
         ] {
             assert!(city_name(id).is_some(), "{id} must resolve to a city");
             assert!(is_known_market_id(id));

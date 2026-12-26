@@ -66,6 +66,55 @@ pub fn is_known_market_location(location: &str) -> bool {
         || island_uuid(location).is_some()
 }
 
+/// Canonical city name for a stored location id, if it is a known city.
+///
+/// Mirrors `albion_rust_market::locations::CITY_IDS`: every zone id of a city
+/// (market, bank, city hub/plaza) resolves to the same name, so a stored
+/// Brecilien hub id (`5000`) renders as `Brecilien`. Unknown ids return `None`.
+#[must_use]
+pub fn canonical_city(location_id: &str) -> Option<&'static str> {
+    let id = leading_id(location_id)?;
+    match id {
+        0 | 6 | 7 => Some("Thetford"),
+        1000..=1002 => Some("Lymhurst"),
+        2000 | 2003 | 2004 => Some("Bridgewatch"),
+        3004 | 3007 | 3008 => Some("Martlock"),
+        4000..=4002 => Some("Fort Sterling"),
+        3005 | 3006 => Some("Caerleon"),
+        5000..=5003 => Some("Brecilien"),
+        3003 => Some("Black Market"),
+        3002 => Some("Highland Cross"),
+        2002 => Some("Steppe Cross"),
+        _ => None,
+    }
+}
+
+/// Canonical grouping key for a stored location id: the city name when known,
+/// the raw id otherwise.
+#[must_use]
+pub fn canonical_location(location_id: &str) -> String {
+    canonical_city(location_id).map_or_else(|| location_id.to_string(), str::to_string)
+}
+
+/// Canonical market zone id for a city (`5003` for Brecilien, `0007` for
+/// Thetford, ...). Unknown ids are returned unchanged.
+#[must_use]
+pub fn canonical_market_id(location_id: &str) -> String {
+    match canonical_city(location_id) {
+        Some("Brecilien") => "5003".to_string(),
+        Some("Black Market") => "3003".to_string(),
+        Some("Highland Cross") => "3002".to_string(),
+        Some("Steppe Cross") => "2002".to_string(),
+        Some("Thetford") => "0007".to_string(),
+        Some("Lymhurst") => "1002".to_string(),
+        Some("Bridgewatch") => "2004".to_string(),
+        Some("Martlock") => "3008".to_string(),
+        Some("Fort Sterling") => "4002".to_string(),
+        Some("Caerleon") => "3005".to_string(),
+        _ => location_id.to_string(),
+    }
+}
+
 /// Leading numeric id of a location string (`0007`, `7`, `7-HellDen` → `7`).
 fn leading_id(location: &str) -> Option<i64> {
     let digits: String = location.chars().take_while(char::is_ascii_digit).collect();
@@ -102,6 +151,9 @@ fn known_market_id(location: &str) -> bool {
             | 4000
             | 4001
             | 4002
+            | 5000
+            | 5001
+            | 5002
             | 5003
     )
 }
@@ -171,7 +223,9 @@ mod tests {
     /// zone `4008`) is a valid location id but not a market.
     #[test]
     fn known_market_location_rejects_unknown_digit_ids() {
-        for id in ["0007", "0006", "4002", "4001", "3005", "3006", "5003"] {
+        for id in [
+            "0007", "0006", "4002", "4001", "3005", "3006", "5000", "5001", "5002", "5003",
+        ] {
             assert!(
                 is_known_market_location(id),
                 "{id} should be a known market"
@@ -195,7 +249,8 @@ mod tests {
     fn known_market_ids_match_the_market_crate_table() {
         for id in [
             "0000", "0006", "0007", "1000", "1001", "1002", "2000", "2002", "2003", "2004", "3002",
-            "3003", "3004", "3005", "3006", "3007", "3008", "4000", "4001", "4002", "5003",
+            "3003", "3004", "3005", "3006", "3007", "3008", "4000", "4001", "4002", "5000", "5001",
+            "5002", "5003",
         ] {
             assert!(known_market_id(id), "{id} missing from the market table");
         }

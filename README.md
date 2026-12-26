@@ -500,18 +500,20 @@ with the amber hint *"the session location is unknown"*.
 Fix it either way:
 
 - **Set the city yourself:** type the location id into **Location override**
-  (e.g. `4002` = Fort Sterling). It now applies **immediately, even while
-  capturing** (no Stop/Start) and is saved to the store, so it is remembered and
-  auto-filled next launch. Common ids: `4002` Fort Sterling, `3005` Caerleon,
+  (e.g. `4002` = Fort Sterling). It applies **immediately, even while
+  capturing** (no Stop/Start). The field pins the city **only when you type
+  one**; leave it empty and capture follows the zone decoded from the game. A
+  pinned override is kept across zone changes until you clear it (or a decoded
+  city replaces it). Common ids: `4002` Fort Sterling, `3005` Caerleon,
   `3008` Martlock, `2004` Bridgewatch, `1002` Lymhurst, `0007` Thetford (the
-  city and bank zone ids below also work). A pinned override is kept across zone
-  changes until you change it, so it also works in cities whose id is not in
-  this list (e.g. Brecilien `5003`).
+  city and bank zone ids below also work; Brecilien is `5003`).
 - **Zone once:** enter a city while capture is running; `opChangeCluster`/`opJoin`
   will set the location and rows will start appearing. Leaving a city for a zone
   that is not a city market location (wild, mists, or an unknown cluster)
   invalidates the learned city, so orders from the new zone are buffered instead
   of being written to the city you just left.
+- The header shows the location and its **source** (`decoded`, `seeded` or
+  `pinned`), so you can tell a zone-learned city from a restored or pinned one.
 
 #### Location ids
 
@@ -527,12 +529,14 @@ it saw (for upload fidelity), and the UI folds them into one city row:
 | Martlock | `3008` | `3004` | `3007` |
 | Fort Sterling | `4002` | `4000` | `4001` |
 | Caerleon | `3005` | — | `3006` |
+| Brecilien | `5003` | `5000` (hub), `5001` (plaza) | `5002` |
 
 Live rows and the Price checker show the city name (hover for the raw id), so a
 `0006` capture appears as Thetford and merges with `0007` rows instead of
-showing a second Thetford row under `0006`. Other ids (`3003` Black Market,
-`3002` Highland Cross, `2002` Steppe Cross, `5003` Brecilien) resolve too; an
-unknown id such as `4008` keeps its raw value.
+showing a second Thetford row under `0006`. Brecilien's hub/plaza/bank ids
+(`5000`/`5001`/`5002`) fold to Brecilien the same way. Other ids (`3003` Black
+Market, `3002` Highland Cross, `2002` Steppe Cross) resolve too; an unknown id
+such as `4008` keeps its raw value.
 
 The header's `(market)` badge only lights up for ids in this table or the
 special forms (`BLACKBANK-*`, `*-HellDen`, `*-Auction2`, `@ISLAND@<uuid>`):

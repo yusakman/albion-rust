@@ -140,6 +140,11 @@ struct Session {
     character: Option<String>,
     location: Option<String>,
     valid_location: bool,
+    /// Where the shown location came from: `decoded`, `seeded`, `pinned`, or
+    /// `unknown`. `meta` only knows whether a city was restored, so the
+    /// distinction between decoded and seeded is taken from the live session's
+    /// `location_source` when capture is running and from meta otherwise.
+    source: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -578,13 +583,6 @@ impl App {
             }));
         }
         app.refresh();
-        #[cfg(feature = "live")]
-        if app.location_override.is_empty() {
-            if let Some(location) = app.session.location.clone() {
-                app.location_override = location.clone();
-                app.capture.set_location_override(Some(location));
-            }
-        }
         app
     }
 
@@ -716,6 +714,20 @@ impl App {
         let valid_location = location_meta
             .as_deref()
             .is_some_and(albion_rust_albion::is_known_market_location);
+        let source_meta = match store.get_meta("last_location_source") {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not read last_location_source");
+                None
+            }
+        };
+        let source = match source_meta.as_deref() {
+            Some("decoded") => "decoded",
+            Some("pinned") => "pinned",
+            Some("seeded") => "seeded",
+            _ if location_meta.is_some() => "seeded",
+            _ => "unknown",
+        };
         let server = match store.get_meta("last_server") {
             Ok(value) => value.unwrap_or_else(|| "-".to_string()),
             Err(error) => {
@@ -728,6 +740,7 @@ impl App {
             character,
             location: location_meta,
             valid_location,
+            source,
         };
 
         self.counts = Counts {
@@ -762,20 +775,45 @@ impl App {
 
         let item_query = self.item_query.trim();
         let item = (!item_query.is_empty()).then_some(item_query);
-        let location = self.location_filter.as_deref();
-        match store.latest_orders_filtered(item, location, SNAPSHOT_LIMIT) {
-            Ok(rows) => {
-                self.orders = rows;
-                self.error = None;
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "could not read the latest orders snapshot");
-                self.error = Some(error.to_string());
-            }
+        match self.location_filter.as_deref() {
+            Some(city) => match store.latest_orders_for_city(item, city, SNAPSHOT_LIMIT) {
+                Ok(rows) => {
+                    self.orders = rows;
+                    self.error = None;
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not read the latest orders snapshot");
+                    self.error = Some(error.to_string());
+                }
+            },
+            None => match store.latest_orders_filtered(item, None, SNAPSHOT_LIMIT) {
+                Ok(rows) => {
+                    self.orders = rows;
+                    self.error = None;
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not read the latest orders snapshot");
+                    self.error = Some(error.to_string());
+                }
+            },
         }
 
         self.locations = match store.distinct_locations() {
-            Ok(locations) => locations,
+            Ok(locations) => {
+                let mut cities: Vec<String> = locations
+                    .iter()
+                    .map(|location| city_or_raw(location))
+                    .collect();
+                cities.sort();
+                cities.dedup();
+                if let Some(filter) = self.location_filter.as_deref()
+                    && !cities.iter().any(|city| city == filter)
+                {
+                    tracing::info!(filter, "location_filter_pruned");
+                    self.location_filter = None;
+                }
+                cities
+            }
             Err(error) => {
                 tracing::warn!(error = %error, "could not list locations");
                 Vec::new()
@@ -1094,17 +1132,20 @@ impl App {
             {
                 let status = self.capture.status();
                 Some(format!(
-                    "running={} device={} datagrams={} frames={} failed={} encrypted={} observations={} store_failed={}",
+                    "running={} device={} datagrams={} frames={} records={} failed={} encrypted={} observations={} store_failed={} stalled={} location_source={}",
                     self.capture.is_running(),
                     self.capture
                         .resolved_device()
                         .unwrap_or_else(|| self.capture.device().to_string()),
                     status.datagrams(),
                     status.frames(),
+                    status.records(),
                     status.failed(),
                     status.encrypted_frames(),
                     status.observations(),
                     status.store_failed(),
+                    status.is_stalled(),
+                    self.session.source,
                 ))
             }
             #[cfg(not(feature = "live"))]
@@ -1151,13 +1192,35 @@ impl App {
                 }
             });
         let freshness = self.freshness_summary();
-        albion_rust_core::logging::diagnostics(
-            env!("CARGO_PKG_VERSION"),
-            &self.db_path,
-            capture.as_deref(),
-            Some(&cloud),
-            Some(&freshness),
-            last_error.as_deref(),
+        let non_market = match self.store.as_ref() {
+            Some(store) => match store.non_market_location_rows() {
+                Ok(rows) if rows.is_empty() => String::new(),
+                Ok(rows) => {
+                    let list = rows
+                        .iter()
+                        .map(|(location, count)| format!("{location}={count}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    tracing::warn!(rows = %list, "rows_under_non_market_location");
+                    format!("\nnon_market_location_rows: {list}")
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not list non-market location rows");
+                    String::new()
+                }
+            },
+            None => String::new(),
+        };
+        format!(
+            "{}{non_market}",
+            albion_rust_core::logging::diagnostics(
+                env!("CARGO_PKG_VERSION"),
+                &self.db_path,
+                capture.as_deref(),
+                Some(&cloud),
+                Some(&freshness),
+                last_error.as_deref(),
+            )
         )
     }
 
@@ -1289,19 +1352,21 @@ impl App {
             let raw_location = self.session.location.as_deref();
             let location_label = raw_location.map_or_else(|| "-".to_string(), city_or_raw);
             ui.label(format!(
-                "server: {}   character: {}   location: {} {}",
+                "server: {}   character: {}   location: {} [{}, {}]",
                 self.session.server,
                 self.session.character.as_deref().unwrap_or("-"),
                 location_label,
+                self.session.source,
                 if self.session.valid_location {
-                    "(market)"
+                    "market"
                 } else {
-                    "(no market)"
+                    "no market"
                 }
             ))
             .on_hover_text(format!(
-                "raw location id: {}",
-                raw_location.unwrap_or("-")
+                "raw location id: {} (source: {}, pin it by typing an override in the Live tab)",
+                raw_location.unwrap_or("-"),
+                self.session.source
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -1429,8 +1494,14 @@ impl App {
             ui.separator();
             #[cfg(feature = "live")]
             {
-                let running = self.capture.is_running();
-                let (text, fill) = if running {
+                let stopping = self.capture.is_stopping();
+                let running = self.capture.is_running() && !stopping;
+                let (text, fill) = if stopping {
+                    (
+                        "Stopping...",
+                        egui::Color32::from_rgb(0x6A, 0x5A, 0x2A),
+                    )
+                } else if running {
                     (
                         "Stop capture",
                         egui::Color32::from_rgb(0xB0, 0x3A, 0x3A),
@@ -1447,7 +1518,7 @@ impl App {
                 .fill(fill)
                 .min_size(egui::vec2(170.0, 32.0));
                 if ui.add(button).clicked() {
-                    if running {
+                    if self.capture.is_running() {
                         self.capture.stop();
                     } else {
                         let override_location = (!self.location_override.trim().is_empty())
@@ -1455,6 +1526,9 @@ impl App {
                         self.capture.set_location_override(override_location);
                         self.capture.start();
                     }
+                }
+                if self.capture.start_queued() {
+                    ui.colored_label(waiting_color(), "start queued — waiting for capture to stop");
                 }
 
                 let status = self.capture.status();
@@ -1501,6 +1575,16 @@ impl App {
                             egui::Color32::LIGHT_RED,
                             format!(
                                 "decoding, but {store_failed} store write(s) failed — rows are being dropped"
+                            ),
+                        );
+                    }
+                    if status.is_stalled() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(0xE0, 0x60, 0x40),
+                            format!(
+                                "capture stalled — datagrams are arriving but no market rows are stored (frames {}, records {}, store failed {store_failed})",
+                                status.frames(),
+                                status.records(),
                             ),
                         );
                     }
@@ -2246,6 +2330,7 @@ impl App {
             .location_filter
             .as_deref()
             .map_or_else(|| "All".to_string(), city_or_raw);
+        let session_city = self.session.location.as_deref().map(city_or_raw);
         egui::ComboBox::from_id_salt("location")
             .selected_text(selected)
             .show_ui(ui, |ui| {
@@ -2256,14 +2341,26 @@ impl App {
                     self.location_filter = None;
                     self.dirty = true;
                 }
-                for location in &self.locations {
-                    let is_selected = self.location_filter.as_deref() == Some(location.as_str());
+                let mut listed: Vec<String> = self.locations.clone();
+                if let Some(city) = session_city.as_ref()
+                    && !listed.iter().any(|entry| entry == city)
+                {
+                    listed.insert(0, city.clone());
+                }
+                listed.sort_by_key(|city| Some(city.clone()) != session_city);
+                for city in &listed {
+                    let is_selected = self.location_filter.as_deref() == Some(city.as_str());
+                    let label = if Some(city) == session_city.as_ref() {
+                        format!("{city} (here)")
+                    } else {
+                        city.clone()
+                    };
                     if ui
-                        .selectable_label(is_selected, city_or_raw(location))
-                        .on_hover_text(format!("raw location id: {location}"))
+                        .selectable_label(is_selected, label)
+                        .on_hover_text(format!("canonical city {city}"))
                         .clicked()
                     {
-                        self.location_filter = Some(location.clone());
+                        self.location_filter = Some(city.clone());
                         self.dirty = true;
                     }
                 }
@@ -2278,8 +2375,16 @@ impl App {
         ));
         let raw_location = self.session.location.as_deref();
         let location_label = raw_location.map_or_else(|| "-".to_string(), city_or_raw);
-        ui.label(format!("location: {location_label}"))
-            .on_hover_text(format!("raw location id: {}", raw_location.unwrap_or("-")));
+        ui.label(format!(
+            "location: {location_label} ({} · {})",
+            self.session.source,
+            if self.session.valid_location {
+                "market"
+            } else {
+                "no market"
+            }
+        ))
+        .on_hover_text(format!("raw location id: {}", raw_location.unwrap_or("-")));
         ui.label(format!("valid market: {}", self.session.valid_location));
 
         ui.separator();
@@ -2321,11 +2426,16 @@ impl App {
             ui.label(format!("observations: {}", status.observations()));
             ui.label(format!("store failed: {}", status.store_failed()));
             ui.add_space(4.0);
-            ui.label("Location override");
+            let pinned = self.capture.override_is_user_set();
+            ui.label(if pinned {
+                "Location override (pinned)"
+            } else {
+                "Location override"
+            });
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.location_override)
-                        .hint_text("e.g. 4002 (Fort Sterling)"),
+                        .hint_text("leave empty to follow the game zone (e.g. 4002)"),
                 )
                 .changed()
             {
@@ -2335,7 +2445,7 @@ impl App {
             }
             ui.label(
                 egui::RichText::new(
-                    "pins the market city for live capture; applies immediately (no need to restart) and is remembered",
+                    "pins the market city only when you type one; leave empty to follow the zone decoded from the game",
                 )
                 .weak(),
             );
@@ -2593,6 +2703,116 @@ fn age_label(at: i64, now: i64) -> (String, egui::Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stored_bag(order_id: i64, location: &str, wire: i64) -> albion_rust_albion::MarketOrder {
+        albion_rust_albion::MarketOrder {
+            id: order_id,
+            item_type_id: "T4_BAG".to_string(),
+            location_id: Some(location.to_string()),
+            quality_level: Some(1),
+            enchantment_level: Some(0),
+            unit_price_silver: wire,
+            amount: 1,
+            auction_type: "offer".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn insert_bag(store: &mut Store, hash: &str, order: albion_rust_albion::MarketOrder, at: i64) {
+        store
+            .insert_observations(
+                &[albion_rust_albion::Observation::MarketOrders(
+                    albion_rust_albion::MarketOrdersObservation {
+                        source: albion_rust_albion::AuctionSource::Offers,
+                        server_id: Some(ServerId::Asia),
+                        location_id: order.location_id().to_string(),
+                        context: None,
+                        snapshot_hash: hash.to_string(),
+                        orders: vec![order],
+                    },
+                )],
+                at,
+            )
+            .expect("insert");
+    }
+
+    /// Phase 0 (L4.1/L4.2/L4.3): rows filed under Brecilien's hub (`5000`), bank
+    /// (`5002`) and market (`5003`) zones fold to one city: the Live filter
+    /// lists `Brecilien` once with no raw id, and the Best board shows one
+    /// Brecilien row and no `5000`.
+    #[test]
+    fn best_board_shows_one_brecilien_row_after_a_5000_capture() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        let store = app.store.as_mut().expect("store");
+        let now = unix_millis(std::time::SystemTime::now());
+        insert_bag(store, "h-5000", stored_bag(1, "5000", 910_000), now);
+        insert_bag(store, "h-5002", stored_bag(2, "5002", 920_000), now);
+        insert_bag(store, "h-5003", stored_bag(3, "5003", 900_000), now);
+
+        app.dirty = true;
+        app.refresh();
+        assert_eq!(
+            app.locations,
+            vec!["Brecilien".to_string()],
+            "the filter lists one canonical city and no raw zone id"
+        );
+
+        let board = build_board_with_store(
+            app.store.as_ref().expect("store"),
+            &BoardQuery {
+                server: ServerId::Asia,
+                item_type_id: "T4_BAG".to_string(),
+                quality_level: 1,
+                enchantment_level: 0,
+                cities: Vec::new(),
+                source: PriceSource::Local,
+                endpoint: None,
+                max_age: Duration::from_secs(600),
+                max_local_age: albion_rust_market::DEFAULT_MAX_LOCAL_AGE,
+                no_cache: true,
+                timeout: Duration::from_secs(1),
+            },
+            now,
+        )
+        .expect("board");
+        assert_eq!(
+            board.board.quotes.len(),
+            1,
+            "one Brecilien row, no 5000/5002 duplicates: {:?}",
+            board.board.quotes
+        );
+        assert_eq!(board.board.quotes[0].city, "Brecilien");
+        assert_eq!(
+            board.board.quotes[0].quote.cheapest_ask,
+            Some(90),
+            "the market zone's cheaper price wins"
+        );
+    }
+
+    /// Phase 0 (L4.2): the Price checker for one item with rows in Thetford and
+    /// Brecilien shows exactly those two cities, never `5000`.
+    #[test]
+    fn price_checker_shows_thetford_and_brecilien_only() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        let store = app.store.as_mut().expect("store");
+        insert_bag(store, "h-0007", stored_bag(1, "0007", 810_000), 1_000);
+        insert_bag(store, "h-5000", stored_bag(2, "5000", 910_000), 1_000);
+
+        app.price.selected = Some("T4_BAG".to_string());
+        app.dirty = true;
+        app.refresh();
+        let cities: Vec<&str> = app.price.rows.iter().map(|row| row.city.as_str()).collect();
+        assert!(cities.contains(&"Thetford"), "{cities:?}");
+        assert!(cities.contains(&"Brecilien"), "{cities:?}");
+        assert!(
+            !cities.iter().any(|city| city.parse::<i64>().is_ok()),
+            "no raw zone id is rendered as a city: {cities:?}"
+        );
+    }
 
     #[test]
     fn silver_formatting_divides_by_ten_thousand() {

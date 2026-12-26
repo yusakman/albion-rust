@@ -37,6 +37,12 @@ pub struct Dispatcher {
     /// cluster change, or the operator's city override), so a capture started
     /// mid-session does not silently discard the first market it sees.
     pending: Vec<PendingOrders>,
+    /// Session location at the last connection-scoped reset, so a zone signal
+    /// that resolves to the same city is a no-op and a different one resets.
+    location_at_last_reset: String,
+    /// Whether the session has ever known a city (so buffered snapshots are
+    /// only attributed to the first city learned, never to a later one).
+    had_location: bool,
 }
 
 /// A market snapshot that arrived before the session location was known.
@@ -60,6 +66,8 @@ impl Dispatcher {
             state: SessionState::new(),
             dedup: Deduplicator::new(DEFAULT_DEDUP_CAPACITY),
             pending: Vec::new(),
+            location_at_last_reset: String::new(),
+            had_location: false,
         }
     }
 
@@ -77,16 +85,52 @@ impl Dispatcher {
     /// location survives zone changes until another decoded location or a new
     /// override replaces it.
     pub fn pin_location(&mut self, location: &str) -> Vec<Observation> {
+        let was = self.location_at_last_reset.clone();
         self.state.pin_location(location);
+        if !was.is_empty() && was != self.state.location_id {
+            if !self.pending.is_empty() {
+                tracing::warn!(
+                    old = %was,
+                    new = %self.state.location_id,
+                    rows = self.pending.len(),
+                    "pending_flush_refused zone_changed"
+                );
+            }
+            self.pending.clear();
+        }
+        self.location_at_last_reset = self.state.location_id.clone();
+        self.had_location |= !self.state.location_id.is_empty();
         self.flush_pending()
     }
 
-    /// Drop per-session request contexts on a new Photon challenge/connection
-    /// (e.g. a socket reset the Join-based detection cannot see). The store and
-    /// upload queue are not touched.
-    pub fn reset_session(&mut self, reason: &str) {
+    /// Drop per-connection decoder state on a cluster/connection change: the
+    /// request contexts and the dedup set (so a snapshot that hashes the same
+    /// after a zone change is not suppressed), and the pending queue's
+    /// attribution (already-buffered rows are never re-labelled to a new city).
+    /// The store and upload queue are not touched.
+    pub fn reset_for_connection(&mut self, reason: &str) -> usize {
         self.state.reset_transient();
-        debug!(reason, "session reset; cleared transient request contexts");
+        self.dedup = Deduplicator::new(DEFAULT_DEDUP_CAPACITY);
+        let dropped_pending = self.pending.len();
+        self.pending.clear();
+        tracing::info!(
+            reason,
+            dropped_pending,
+            "session_reset; cleared request contexts, dedup set and pending queue"
+        );
+        dropped_pending
+    }
+
+    /// Release the operator's pin so the next decoded zone signal wins.
+    pub fn release_location_pin(&mut self) {
+        self.state.release_location_pin();
+    }
+
+    /// Seed the session location (a restored city, never a pin).
+    pub fn seed_location(&mut self, location: &str) {
+        self.state.seed(None, "", location);
+        self.location_at_last_reset = self.state.location_id.clone();
+        self.had_location |= !self.state.location_id.is_empty();
     }
 
     /// Feed one decoded message, returning any observations it produced.
@@ -128,17 +172,17 @@ impl Dispatcher {
             }
             OP_GET_GAME_SERVER_BY_CLUSTER => {
                 self.state.apply_get_game_server_by_cluster(params);
-                self.flush_pending()
+                self.handle_location_signal()
             }
             OP_CHANGE_CLUSTER if !is_request => {
                 if let Some(raw) = params.get(&0).and_then(value_as_string) {
                     self.state.apply_change_cluster(&raw);
                 }
-                self.flush_pending()
+                self.handle_location_signal()
             }
             OP_CLUSTER_LOCATION => {
                 self.state.apply_cluster_location(params);
-                self.flush_pending()
+                self.handle_location_signal()
             }
             OP_AUCTION_GET_OFFERS | OP_AUCTION_GET_REQUESTS if is_request => {
                 self.state.record_context(params);
@@ -167,6 +211,50 @@ impl Dispatcher {
                 Vec::new()
             }
         }
+    }
+
+    /// Finish a zone/location signal.
+    ///
+    /// * A signal that resolves to no city while a city was known leaves the
+    ///   city and drops any buffered snapshots (they were browsed in the city
+    ///   just left and must never be attributed to a later one).
+    /// * A signal that moves to a different city resets the connection-scoped
+    ///   decoder state (request contexts + dedup) so nothing from the previous
+    ///   city pairs with a response in the new one. Buffered snapshots are
+    ///   flushed only when this is the first city learned (a capture started
+    ///   mid-session); otherwise they are refused and dropped.
+    fn handle_location_signal(&mut self) -> Vec<Observation> {
+        let current = self.state.location_id.clone();
+        if current == self.location_at_last_reset {
+            return self.flush_pending();
+        }
+        let previous = self.location_at_last_reset.clone();
+        self.location_at_last_reset = current.clone();
+        // Buffered snapshots are only ever attributed to a city learned from
+        // an *unknown* state (a capture started mid-session). A snapshot seen
+        // while a city was known (then cleared, then another city learned) is
+        // refused.
+        let never_had_city = previous.is_empty() && !self.had_location;
+        if never_had_city && !current.is_empty() {
+            self.had_location = true;
+            let pending = self.flush_pending();
+            self.reset_for_connection("cluster_change");
+            return pending;
+        }
+        if !current.is_empty() {
+            self.had_location = true;
+        }
+        if !self.pending.is_empty() {
+            tracing::warn!(
+                old = %previous,
+                new = %current,
+                rows = self.pending.len(),
+                "pending_flush_refused zone_changed"
+            );
+            self.pending.clear();
+        }
+        self.reset_for_connection("cluster_change");
+        Vec::new()
     }
 
     fn on_event(&mut self, code: u16, _params: &BTreeMap<u8, Value>) -> Vec<Observation> {
@@ -587,6 +675,8 @@ mod tests {
     fn with_state() -> Dispatcher {
         let mut dispatcher = Dispatcher::new();
         dispatcher.state_mut().set_location("3005");
+        dispatcher.location_at_last_reset = dispatcher.state().location_id.clone();
+        dispatcher.had_location = true;
         dispatcher
     }
 
@@ -1120,6 +1210,199 @@ mod tests {
         };
         assert_eq!(gold.prices, vec![3000, 3050]);
         assert_eq!(gold.timestamps.len(), 2);
+    }
+
+    /// L1.5 / L1.6: `opGetGameServerByCluster` (bare zone id) and
+    /// `opChangeCluster`/`opClusterLocation` (`<location>@<cluster>`) resolve the
+    /// same input identically, including the `@` split.
+    #[test]
+    fn zone_and_cluster_signals_resolve_the_same_location() {
+        let mut from_zone = Dispatcher::new();
+        let mut from_cluster = Dispatcher::new();
+        for (raw, expected) in [
+            ("4002", "4002"),
+            ("4002@2026", "4002"),
+            ("5000", "5000"),
+            ("5002@2026", "5002"),
+            ("ADCSEASON_12@2026", ""),
+        ] {
+            from_zone.handle(&response(
+                1,
+                BTreeMap::from([
+                    (
+                        PARAM_OPERATION_CODE,
+                        Value::Int64(i64::from(OP_GET_GAME_SERVER_BY_CLUSTER)),
+                    ),
+                    (0, Value::String(raw.to_string())),
+                ]),
+            ));
+            from_cluster.handle(&response(
+                1,
+                BTreeMap::from([
+                    (
+                        PARAM_OPERATION_CODE,
+                        Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                    ),
+                    (0, Value::String(raw.to_string())),
+                ]),
+            ));
+            assert_eq!(
+                from_zone.state().location_id,
+                expected,
+                "opGetGameServerByCluster({raw})"
+            );
+            assert_eq!(
+                from_cluster.state().location_id,
+                expected,
+                "opClusterLocation({raw})"
+            );
+        }
+    }
+
+    /// L3.1: a cluster change resets the per-connection decoder state: the
+    /// request contexts and the dedup set, so a snapshot that hashes the same
+    /// in the new city is emitted, not suppressed.
+    #[test]
+    fn a_cluster_change_resets_decoder_contexts_and_dedup() {
+        let mut dispatcher = with_state();
+        dispatcher.handle(&request(
+            OP_AUCTION_GET_OFFERS as u8,
+            BTreeMap::from([(PARAM_MESSAGE_ID, Value::Int64(5)), (5, Value::Int64(2))]),
+        ));
+        assert!(dispatcher.state().resolve_context(Some(5)).is_some());
+
+        let offer = || {
+            response(
+                1,
+                BTreeMap::from([
+                    (
+                        PARAM_OPERATION_CODE,
+                        Value::Int64(i64::from(OP_AUCTION_GET_OFFERS)),
+                    ),
+                    (
+                        0,
+                        Value::StringArray(vec![
+                            r#"{"Id":1,"LocationId":"5000","UnitPriceSilver":100,"Amount":5,"AuctionType":"offer"}"#
+                                .to_string(),
+                        ]),
+                    ),
+                ]),
+            )
+        };
+        // The same order in the old city: emitted once, then deduped.
+        assert_eq!(dispatcher.handle(&offer()).len(), 1);
+        assert_eq!(dispatcher.handle(&offer()).len(), 0);
+
+        // A cluster change to another city resets contexts + dedup.
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                ),
+                (0, Value::String("1002@2026".to_string())),
+            ]),
+        ));
+        assert_eq!(dispatcher.state().location_id, "1002");
+        assert!(
+            dispatcher.state().resolve_context(Some(5)).is_none(),
+            "request contexts from the previous city must be dropped"
+        );
+        assert_eq!(
+            dispatcher.handle(&offer()).len(),
+            1,
+            "the identical snapshot in the new city must not be deduped away"
+        );
+    }
+
+    /// L3.8: a snapshot buffered while the location was unknown is attributed
+    /// to the first city learned (a capture started mid-session), but one
+    /// buffered in a *known* city that was then cleared is never re-labelled
+    /// by a later zone change.
+    #[test]
+    fn a_buffered_snapshot_is_not_relabelled_by_a_later_zone_change() {
+        let mut dispatcher = Dispatcher::new();
+        let orders = Value::StringArray(vec![
+            r#"{"Id":1,"ItemTypeId":"T4_RELIC","UnitPriceSilver":100,"Amount":5,"AuctionType":"offer"}"#
+                .to_string(),
+        ]);
+        assert!(
+            dispatcher
+                .handle(&response(
+                    1,
+                    BTreeMap::from([
+                        (
+                            PARAM_OPERATION_CODE,
+                            Value::Int64(i64::from(OP_AUCTION_GET_OFFERS)),
+                        ),
+                        (0, orders),
+                    ]),
+                ))
+                .is_empty()
+        );
+        // First zone learned: the pending snapshot was browsed in this city.
+        let flushed = dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("4002".to_string())),
+            ]),
+        ));
+        assert_eq!(flushed.len(), 1);
+        let Observation::MarketOrders(snapshot) = &flushed[0] else {
+            panic!("expected market orders");
+        };
+        assert_eq!(snapshot.location_id, "4002");
+
+        // Now a snapshot is buffered in this known city (pinned override that
+        // was cleared), then the city is cleared and a different city is learned.
+        let orders = Value::StringArray(vec![
+            r#"{"Id":2,"ItemTypeId":"T4_RELIC","UnitPriceSilver":100,"Amount":5,"AuctionType":"offer"}"#
+                .to_string(),
+        ]);
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                ),
+                (0, Value::String("ADCSEASON_12@2026".to_string())),
+            ]),
+        ));
+        assert_eq!(dispatcher.state().location_id, "");
+        assert!(
+            dispatcher
+                .handle(&response(
+                    1,
+                    BTreeMap::from([
+                        (
+                            PARAM_OPERATION_CODE,
+                            Value::Int64(i64::from(OP_AUCTION_GET_OFFERS)),
+                        ),
+                        (0, orders),
+                    ]),
+                ))
+                .is_empty()
+        );
+        let observations = dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("5003".to_string())),
+            ]),
+        ));
+        assert!(
+            observations.is_empty(),
+            "a snapshot browsed in another city must not be labelled with the new city"
+        );
     }
 
     #[test]

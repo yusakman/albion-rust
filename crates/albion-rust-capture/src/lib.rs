@@ -18,7 +18,9 @@ pub use devices::{
 pub use error::{CaptureError, Result};
 pub use live::{CaptureOptions, LiveSource, LiveSummary, StopFlag};
 pub use offline::{OfflineOptions, OfflineReader, OfflineSource, OfflineSummary};
-pub use supervisor::{Attempt, RestartPolicy, SupervisorStats, supervise};
+pub use supervisor::{
+    Attempt, BACKOFF_SLICE, RestartPolicy, SupervisorStats, supervise, supervise_with_stop,
+};
 
 pub type CaptureResult<T> = Result<T, CaptureError>;
 

@@ -18,6 +18,9 @@ pub struct ReceiveReport {
     pub messages: Vec<PhotonMessage>,
     pub encrypted_frames: usize,
     pub ignored_commands: usize,
+    /// Connection identity of the first packet in this datagram (used to
+    /// detect a socket reset that a Join/cluster change cannot see).
+    pub identity: Option<PacketIdentity>,
 }
 
 impl ReceiveReport {
@@ -26,6 +29,7 @@ impl ReceiveReport {
             messages: Vec::new(),
             encrypted_frames: 0,
             ignored_commands: 0,
+            identity: None,
         }
     }
 }
@@ -86,6 +90,16 @@ impl PhotonParser {
         }
     }
 
+    /// Drop every partially assembled fragment (a connection or cluster change
+    /// means their remaining pieces will never arrive), returning how many
+    /// were dropped. The cumulative counters are kept.
+    pub fn reset(&mut self) -> usize {
+        let dropped = self.pending_segments.len();
+        self.pending_segments.clear();
+        self.segment_order.clear();
+        dropped
+    }
+
     pub fn receive_packet(&mut self, payload: &[u8]) -> Result<ReceiveReport, PhotonError> {
         if payload.len() < PHOTON_HEADER_LENGTH {
             return Err(PhotonError::Truncated {
@@ -127,6 +141,7 @@ impl PhotonParser {
         }
 
         let mut report = ReceiveReport::new();
+        report.identity = Some(identity);
         for (range_offset, length) in ranges {
             let end = range_offset + length;
             let single = self.receive_single_packet(&payload[range_offset..end])?;
@@ -148,6 +163,7 @@ impl PhotonParser {
                 messages: Vec::new(),
                 encrypted_frames: 1,
                 ignored_commands: usize::from(command_count),
+                identity: Some(identity),
             });
         }
 
@@ -187,6 +203,7 @@ impl PhotonParser {
             command_count,
         };
         let mut report = ReceiveReport::new();
+        report.identity = Some(identity);
         for _ in 0..command_count {
             let (next_offset, command_report) = self.handle_command(payload, offset)?;
             offset = next_offset;
@@ -294,6 +311,7 @@ impl PhotonParser {
                     messages: Vec::new(),
                     encrypted_frames: 0,
                     ignored_commands: 1,
+                    identity: None,
                 },
             ));
         }
@@ -310,6 +328,7 @@ impl PhotonParser {
                     messages: Vec::new(),
                     encrypted_frames: 1,
                     ignored_commands: 0,
+                    identity: None,
                 },
             ));
         }
@@ -405,6 +424,7 @@ impl PhotonParser {
                     messages: Vec::new(),
                     encrypted_frames: 0,
                     ignored_commands: 1,
+                    identity: None,
                 },
             ));
         }
@@ -450,6 +470,7 @@ impl PhotonParser {
                     messages: Vec::new(),
                     encrypted_frames: 0,
                     ignored_commands: 1,
+                    identity: None,
                 },
             ));
         }
@@ -471,6 +492,7 @@ impl PhotonParser {
                         messages: Vec::new(),
                         encrypted_frames: 0,
                         ignored_commands: 1,
+                        identity: None,
                     },
                 ));
             }

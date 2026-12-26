@@ -718,6 +718,46 @@ impl Store {
         Ok(locations)
     }
 
+    /// Order rows whose `location_id` is not a known market city (a mistyped
+    /// pin, a stale zone id). Diagnostics surface them so the damage from a
+    /// stale pin is countable.
+    pub fn non_market_location_rows(&self) -> Result<Vec<(String, i64)>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT location_id, COUNT(*) FROM observed_orders GROUP BY location_id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (location, count) = row?;
+            if !albion_rust_albion::is_known_market_location(&location) {
+                out.push((location, count));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Latest order per `(server, order_id, item)` whose stored `location_id`
+    /// folds to one canonical city (`city`), i.e. every zone id of that city
+    /// (`0006`/`0007`, `5000`/`5002`/`5003`, ...) is one slice.
+    pub fn latest_orders_for_city(
+        &self,
+        item_query: Option<&str>,
+        city: &str,
+        limit: i64,
+    ) -> Result<Vec<StoredOrder>> {
+        let rows = self.latest_orders_filtered_with_cloud(item_query, None, i64::MAX, true)?;
+        Ok(rows
+            .into_iter()
+            .filter(|order| {
+                albion_rust_albion::canonical_location(&order.location_id) == city
+                    || order.location_id == city
+            })
+            .take(limit.max(0) as usize)
+            .collect())
+    }
+
     /// Monotonic counter bumped inside the same transaction as every write
     /// (capture, cloud pull, migration), so a poll reads one `meta` row instead
     /// of scanning the three observation tables (EF-1).

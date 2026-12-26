@@ -148,13 +148,24 @@ session): 11,268 / 11,298 frames decoded, `failed_frames=30`, 0 encrypted.
   reports whichever zone the character stands in, including city bank zones
   (`0006` Bank of Thetford, `1001`, `2003`, `3007`, `4001`, `3006` Bank of
   Caerleon) and city zones (`0000`, `1000`, `2000`, `3004`, `4000`), not just the
-  market zone (`0007`, `1002`, `2004`, `3008`, `4002`). Market rows keep the raw
-  id they were captured under (upload fidelity), but every display and
-  aggregation goes through one canonical city table
-  (`albion-rust-market/src/locations.rs`), so `0006` and `0007` fold into a single
-  Thetford row instead of showing two rows for one market. Rows stored under
-  `0006` before this fix are not rewritten: the fold happens at read time, so
-  they merge with `0007` rows automatically.
+  market zone (`0007`, `1002`, `2004`, `3008`, `4002`). Brecilien's zone block is
+  `5000` (city hub), `5001` (plaza), `5002` (bank) and `5003` (Brecilien Market):
+  all four fold to `Brecilien`, and `5003` is the canonical market id written
+  when a city has to be written under one id. Market rows keep the raw id they
+  were captured under (upload fidelity), but every display and aggregation goes
+  through one canonical city table (`albion-rust-market/src/locations.rs`), so
+  `0006` and `0007` fold into a single Thetford row instead of showing two rows
+  for one market. Rows stored under `0006` (or `5000`/`5002`) before this fix
+  are not rewritten: the fold happens at read time, so they merge with `0007` /
+  `5003` rows automatically.
+- **Zone parsing is shared**: `opGetGameServerByCluster` (bare zone id at
+  `param 0`) and `opChangeCluster`/`opClusterLocation` (`"<location>@<cluster>"`)
+  both go through the same parser, so the `@` head is split identically on every
+  path (an unresolvable head invalidates the session location as above).
+- **Location source**: the session location is *decoded* from the game zone
+  signals, *seeded* from the store's `last_location` on start (a seed is never
+  pinned and a decoded signal may replace it), or *pinned* only by an explicit
+  operator override. A decoded city releases a pin.
 - Market-order responses appear on op `81` (offers), `82` (requests), and `83`
   (buy offer); all carry the order array at `param 0`. Which array arrives is not
   guaranteed by op code, so treat any response with a `[]string` at `param 0` as

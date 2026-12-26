@@ -26,7 +26,9 @@ pub use freshness::{
     latest_by_scope, live_freshness_samples, price_check_freshness_samples,
     report_board_against_live, report_price_check_against_live, short_age,
 };
-pub use locations::{canonical_location, city_name, city_or_raw, is_known_market_id, numeric_id};
+pub use locations::{
+    canonical_id, canonical_location, city_name, city_or_raw, is_known_market_id, numeric_id,
+};
 pub use price_check::{PriceRow, merge_aodp, price_check};
 pub use source::{local_quotes, quotes_from_cached, quotes_from_prices, wire_to_silver};
 

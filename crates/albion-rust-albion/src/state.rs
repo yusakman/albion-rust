@@ -13,6 +13,32 @@ use crate::model::{HistoryRequest, RequestContext};
 
 const MAX_CONTEXTS: usize = 64;
 
+/// Where the current session location came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocationSource {
+    /// No location is known.
+    #[default]
+    Unknown,
+    /// Restored from the store's `last_location` (never a pin).
+    Seeded,
+    /// Learned from a decoded Join/cluster/zone signal.
+    Decoded,
+    /// Pinned by an explicit operator override.
+    Pinned,
+}
+
+impl LocationSource {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Seeded => "seeded",
+            Self::Decoded => "decoded",
+            Self::Pinned => "pinned",
+        }
+    }
+}
+
 /// Mutable state derived from the decoded message stream.
 #[derive(Debug, Clone, Default)]
 pub struct SessionState {
@@ -77,6 +103,26 @@ impl SessionState {
         self.location_pinned
     }
 
+    /// Where the current session location came from.
+    #[must_use]
+    pub fn location_source(&self) -> LocationSource {
+        if self.location_id.is_empty() {
+            LocationSource::Unknown
+        } else if self.location_pinned {
+            LocationSource::Pinned
+        } else if self.location_seeded {
+            LocationSource::Seeded
+        } else {
+            LocationSource::Decoded
+        }
+    }
+
+    /// Release the operator's pin so the next decoded zone signal (or the
+    /// seeded/decoded value) wins again.
+    pub fn release_location_pin(&mut self) {
+        self.location_pinned = false;
+    }
+
     /// Clear the session location so market orders are withheld instead of
     /// being attributed to a stale city. A pinned override is kept.
     pub fn clear_location(&mut self) {
@@ -97,29 +143,40 @@ impl SessionState {
     /// invalidated instead of being reused, because city market orders ship
     /// `LocationId:null` and would otherwise be written to the wrong city.
     pub fn apply_zone_location(&mut self, raw: &str) -> bool {
-        let location = normalize_location_id(raw);
-        if !location.is_empty() {
-            let changed = self.location_id != location;
-            self.store_location(&location, raw);
-            return changed;
-        }
-        let had_location = self.has_unpinned_location();
-        self.clear_location();
-        had_location
+        self.apply_location_signal(raw)
     }
 
     /// Apply a zone/cluster signal that names the zone as `"<location>@<cluster>"`
     /// (or an island form); a zone that resolves to no city invalidates the
     /// current location.
     pub fn apply_cluster_zone(&mut self, raw: &str) -> bool {
+        self.apply_location_signal(raw)
+    }
+
+    /// Shared zone parser for both `opGetGameServerByCluster` (bare zone id)
+    /// and `opChangeCluster`/`opClusterLocation` (`"<location>@<cluster>"`).
+    /// Both entry points must resolve identical inputs identically.
+    fn apply_location_signal(&mut self, raw: &str) -> bool {
         let location = location_from_cluster_param(raw);
         if !location.is_empty() {
+            if self.location_pinned && self.location_id != location {
+                tracing::info!(
+                    was = %self.location_id,
+                    decoded = %location,
+                    raw,
+                    "location_pin_released"
+                );
+            }
             let changed = self.location_id != location;
             self.store_location(&location, raw);
             return changed;
         }
         let had_location = self.has_unpinned_location();
+        let was = self.location_id.clone();
         self.clear_location();
+        if had_location {
+            tracing::info!(raw, was = %was, "location_cleared");
+        }
         had_location
     }
 
@@ -128,10 +185,22 @@ impl SessionState {
     }
 
     fn store_location(&mut self, location: &str, raw: &str) {
+        let previous = self.location_id.clone();
+        let previous_source = self.location_source();
+        let was_pinned = self.location_pinned;
         self.location_id = location.to_string();
         self.location_string = raw.trim().to_string();
         self.location_seeded = false;
         self.location_pinned = false;
+        if previous != location || was_pinned {
+            tracing::info!(
+                from = %previous,
+                to = %location,
+                source = "decoded",
+                was = previous_source.label(),
+                "location_changed"
+            );
+        }
     }
 
     /// Apply a zone response from `opChangeCluster` (`param 0` is the new zone).
@@ -190,6 +259,7 @@ impl SessionState {
         if !location.is_empty() {
             self.set_location(location);
             self.location_seeded = true;
+            tracing::info!(value = location, source = "meta", "location_seeded");
         }
     }
 
@@ -205,14 +275,22 @@ impl SessionState {
     }
 
     /// Pin the session location from the operator's override. Pinned locations
-    /// are not invalidated by zone changes.
+    /// are not invalidated by zone changes until a decoded city is learned.
     pub fn pin_location(&mut self, raw: &str) {
         let location = normalize_location_id(raw);
         if !location.is_empty() {
-            self.location_id = location;
+            let from = self.location_id.clone();
+            self.location_id = location.clone();
             self.location_string = raw.trim().to_string();
             self.location_seeded = false;
             self.location_pinned = true;
+            tracing::info!(
+                from = %from,
+                to = %location,
+                source = "pinned",
+                value = raw,
+                "location_changed"
+            );
         }
     }
 

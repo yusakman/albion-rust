@@ -1,10 +1,34 @@
 # Location tracking across city changes: why the offline-freshness flow breaks
 
-> Status: diagnosis + plan — 2026-12-27. Companion to
+> Status: **implemented** — 2026-12-27. Diagnosis + plan written first; all
+> four phases (0–4) landed in the same change set and the full gate
+> (`fmt`, `clippy`, workspace + `ui`/`desktop-lite` clippy, `cargo test
+> --workspace`, `--help`) passes. Companion to
 > `docs/CLOUD_SYNC_FIX_PLAN_2026-12-26.md` (which fixed the shared-cloud
 > transport; this document fixes the **local** location/freshness pipeline that
 > the partner hit while testing 0.3.0), `docs/PROTOCOL.md` §7 and
 > `docs/DEVIATIONS.md`.
+>
+> Implementation map:
+> - Phase 0: `albion-rust-market::locations` gained `5000`/`5001`/`5002` +
+>   `canonical_id`; `albion-rust-albion::location` gained
+>   `canonical_city`/`canonical_location`/`canonical_market_id` and the
+>   `known_market_id` ids; the UI Location filter folds to canonical cities and
+>   `Store::latest_orders_for_city` / `Store::non_market_location_rows` were
+>   added. Docs: README location table + `PROTOCOL.md` §7.
+> - Phase 1: `App::new` no longer auto-fills the override; a seed is never
+>   pinned (`LocationSource`, `location_seeded` log); a decoded city replaces a
+>   stale override and a cleared override releases the pin; zone/cluster
+>   signals share one parser (`location_from_cluster_param`).
+> - Phase 2: `PhotonParser::reset` + `ReceiveReport::identity`;
+>   `Dispatcher::reset_for_connection` on cluster and challenge changes; the
+>   stalled-decoder watchdog (`capture_stalled`, `CaptureStatus::is_stalled`);
+>   queued Start during reap; slice-interruptible supervisor backoff.
+> - Phase 3: header shows location source + market badge; the filter list is
+>   canonical; location transitions are logged; diagnostics carry
+>   `non_market_location_rows`.
+> - Phase 4: docs only. The read-side fold was left in place (no row rewrite),
+>   per L1.2 / L5.4.
 
 ## The flow that must work
 

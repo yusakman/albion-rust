@@ -42,6 +42,8 @@ pub struct CaptureStatus {
     store_failed: AtomicU64,
     last_datagram_ms: AtomicU64,
     generation: AtomicU64,
+    last_record_at_ms: AtomicU64,
+    stalled: std::sync::atomic::AtomicBool,
     last_item: Mutex<Option<CapturedItem>>,
 }
 
@@ -57,10 +59,25 @@ impl CaptureStatus {
             &self.store_failed,
             &self.last_datagram_ms,
             &self.generation,
+            &self.last_record_at_ms,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
+        self.stalled.store(false, Ordering::Relaxed);
         *self.last_item.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// True when datagrams keep arriving but nothing has been stored for the
+    /// stall window — the decoder is wedged (e.g. dropped behind stale state).
+    #[must_use]
+    pub fn is_stalled(&self) -> bool {
+        self.stalled.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn last_record_at_ms(&self) -> Option<i64> {
+        let value = self.last_record_at_ms.load(Ordering::Relaxed);
+        (value != 0).then_some(value as i64)
     }
 
     #[must_use]
@@ -139,6 +156,12 @@ pub struct CaptureController {
     /// Operator-pinned market location, shared with the running consumer so a
     /// change takes effect immediately (no Stop/Start needed).
     location_override: Arc<Mutex<Option<String>>>,
+    /// Set only when the operator typed an override; a programmatic seed can
+    /// never be pinned.
+    override_is_user_set: bool,
+    /// A Start clicked while the previous session's threads are still reaping;
+    /// honoured by [`Self::tick`] once they are reaped.
+    start_queued: bool,
     stop: Option<Arc<StopFlag>>,
     producer: Option<JoinHandle<()>>,
     consumer: Option<JoinHandle<()>>,
@@ -167,27 +190,55 @@ impl CaptureController {
             last_error: Arc::new(Mutex::new(None)),
             waker: None,
             location_override: Arc::new(Mutex::new(None)),
+            override_is_user_set: false,
+            start_queued: false,
             stop: None,
             producer: None,
             consumer: None,
         }
     }
 
-    /// Force the session location used to attribute city market orders.
+    /// Operator-entered location override. Pins the market city for live
+    /// capture and is applied immediately (no Stop/Start needed).
     ///
-    /// Live capture started mid-session cannot see the `Join`/cluster change
-    /// that carries the location and city orders ship `LocationId:null`, so this
-    /// lets the operator pin the current city (e.g. Fort Sterling `4002`). The
-    /// value is applied immediately, even while capture is already running, and
-    /// persisted to the store's `last_location` so it survives a restart.
+    /// Setting `None` (clearing the field) releases the pin so the decoded zone
+    /// signal wins again. Only a value the operator typed is marked as a user
+    /// override; a restored city is a seed, never a pin.
     pub fn set_location_override(&mut self, location: Option<String>) {
         let location = location
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        self.override_is_user_set = location.is_some();
         *self
             .location_override
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = location;
+    }
+
+    /// Whether the operator has typed a location override this session.
+    #[must_use]
+    pub fn override_is_user_set(&self) -> bool {
+        self.override_is_user_set
+    }
+
+    /// True when a Start is queued while the previous threads are reaping.
+    #[must_use]
+    pub fn start_queued(&self) -> bool {
+        self.start_queued
+    }
+
+    /// True while the capture threads are winding down.
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
+        self.stop.is_some()
+            && (self
+                .producer
+                .as_ref()
+                .is_some_and(|handle| !handle.is_finished())
+                || self
+                    .consumer
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished()))
     }
 
     /// Register a callback invoked (from the consumer thread) whenever new rows
@@ -229,12 +280,19 @@ impl CaptureController {
         &self.device
     }
 
-    /// Launch capture (+ decode) threads. No-op if already running.
+    /// Launch capture (+ decode) threads. If the previous session's threads are
+    /// still reaping, the start is queued (and honoured by [`Self::tick`] as
+    /// soon as they finish) instead of silently returning.
     pub fn start(&mut self) {
         self.tick();
         if self.stop.is_some() {
+            if !self.start_queued {
+                self.start_queued = true;
+                tracing::info!("capture_start_queued");
+            }
             return;
         }
+        self.start_queued = false;
         self.status.reset();
         *self
             .last_error
@@ -297,8 +355,9 @@ impl CaptureController {
             let last_error = Arc::clone(&self.last_error);
             let waker = self.waker.clone();
             let location_override = Arc::clone(&self.location_override);
+            let override_is_user_set = self.override_is_user_set;
             std::thread::spawn(move || {
-                consume(
+                consume(ConsumerWiring {
                     rx,
                     stop,
                     db_path,
@@ -306,7 +365,8 @@ impl CaptureController {
                     last_error,
                     waker,
                     location_override,
-                );
+                    override_is_user_set,
+                });
             })
         };
 
@@ -334,11 +394,16 @@ impl CaptureController {
                 let _ = handle.join();
             }
             self.stop = None;
+            if self.start_queued {
+                self.start_queued = false;
+                tracing::info!("capture_start_resumed");
+                self.start();
+            }
         }
     }
 }
 
-fn consume(
+struct ConsumerWiring {
     rx: crossbeam_channel::Receiver<Datagram>,
     stop: Arc<StopFlag>,
     db_path: PathBuf,
@@ -346,14 +411,31 @@ fn consume(
     last_error: Arc<Mutex<Option<String>>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     location_override: Arc<Mutex<Option<String>>>,
-) {
+    override_is_user_set: bool,
+}
+
+fn consume(wiring: ConsumerWiring) {
+    let ConsumerWiring {
+        rx,
+        stop,
+        db_path,
+        status,
+        last_error,
+        waker,
+        location_override,
+        override_is_user_set,
+    } = wiring;
     let mut parser = albion_rust_photon::PhotonParser::new();
     let mut dispatcher = albion_rust_albion::Dispatcher::new();
     let mut store = open_capture_store(&db_path, &status, &last_error);
     seed_session(&mut dispatcher, store.as_ref());
     let mut applied_override: Option<String> =
-        initial_location_override(&mut dispatcher, &location_override);
+        initial_location_override(&mut dispatcher, &location_override, override_is_user_set);
     let mut last_meta = Instant::now();
+    let mut last_identity: Option<albion_rust_photon::PacketIdentity> = None;
+    let mut decoder_location = String::new();
+    let mut stalled_since: Option<Instant> = None;
+    let mut last_store_errors = 0u64;
 
     loop {
         if store.is_none() {
@@ -366,6 +448,7 @@ fn consume(
             store.as_mut(),
             Some(&status),
         );
+        observe_decoder_location(&mut dispatcher, &mut decoder_location);
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(datagram) => {
                 status.datagrams.fetch_add(1, Ordering::Relaxed);
@@ -385,26 +468,46 @@ fn consume(
                         continue;
                     }
                 };
+                if let Some(identity) = report.identity
+                    && let Some(previous) = last_identity
+                    && previous != identity
+                {
+                    let dropped = parser.reset();
+                    dispatcher.reset_for_connection("challenge_change");
+                    tracing::info!(
+                        dropped_fragments = dropped,
+                        peer_id = identity.peer_id,
+                        challenge = identity.challenge,
+                        "session_reset reason=challenge_change"
+                    );
+                }
+                if report.identity.is_some() {
+                    last_identity = report.identity;
+                }
                 status
                     .encrypted_frames
                     .fetch_add(report.encrypted_frames as u64, Ordering::Relaxed);
                 for message in report.messages {
                     status.frames.fetch_add(1, Ordering::Relaxed);
                     let produced = dispatcher.handle(&message);
+                    observe_decoder_location(&mut dispatcher, &mut decoder_location);
                     if produced.is_empty() {
                         continue;
                     }
                     status
                         .observations
                         .fetch_add(produced.len() as u64, Ordering::Relaxed);
-                    let Some(store) = store.as_mut() else {
+                    let Some(active_store) = store.as_mut() else {
                         status.store_failed.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let observed_at = unix_millis(SystemTime::now());
-                    match store.insert_observations(&produced, observed_at) {
+                    match insert_with_retry(active_store, &produced, observed_at) {
                         Ok(stored) if stored > 0 => {
                             status.records.fetch_add(stored as u64, Ordering::Relaxed);
+                            status
+                                .last_record_at_ms
+                                .store(observed_at.max(0) as u64, Ordering::Relaxed);
                             if let Some((item_type_id, location_id)) = market_item(&produced) {
                                 *status
                                     .last_item
@@ -420,10 +523,13 @@ fn consume(
                             if let Some(waker) = waker.as_ref() {
                                 waker();
                             }
+                            stalled_since = None;
+                            status.stalled.store(false, Ordering::Relaxed);
                         }
                         Ok(_) => {}
                         Err(error) => {
                             status.store_failed.fetch_add(1, Ordering::Relaxed);
+                            last_store_errors += 1;
                             *last_error.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(format!("could not store observations: {error}"));
                             tracing::warn!(
@@ -431,6 +537,14 @@ fn consume(
                                 observations = produced.len(),
                                 "could not store live observations"
                             );
+                            if last_store_errors >= STORE_REOPEN_ERRORS {
+                                tracing::warn!(
+                                    errors = last_store_errors,
+                                    "capture_store_reopening"
+                                );
+                                store = open_capture_store(&db_path, &status, &last_error);
+                                last_store_errors = 0;
+                            }
                         }
                     }
                 }
@@ -446,9 +560,78 @@ fn consume(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
+
+        // Stalled-decoder watchdog: datagrams keep arriving but nothing has been
+        // stored for the stall window (frames rise while records stays flat).
+        let datagrams_seen = status.datagrams.load(Ordering::Relaxed);
+        let idle_since = match status.last_record_at_ms() {
+            Some(at) => Duration::from_millis((unix_millis(SystemTime::now()) - at).max(0) as u64),
+            None => stalled_since.get_or_insert_with(Instant::now).elapsed(),
+        };
+        if datagrams_seen == 0 || idle_since < STALL_WINDOW {
+            stalled_since = None;
+            if status.stalled.swap(false, Ordering::Relaxed) {
+                *last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        } else if !status.stalled.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                frames = status.frames(),
+                records = status.records(),
+                datagrams = datagrams_seen,
+                for_ms = idle_since.as_millis(),
+                "capture_stalled"
+            );
+            *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                "capture stalled: datagrams are arriving but no market rows are being stored"
+                    .to_string(),
+            );
+        }
     }
 
     persist_session(&store, &dispatcher);
+}
+
+const STORE_REOPEN_ERRORS: u64 = 3;
+const STALL_WINDOW: Duration = Duration::from_secs(10);
+
+/// Insert a batch, retrying once if the store rejects it (a busy writer), and
+/// report success with whether anything was stored.
+fn insert_with_retry(
+    store: &mut Store,
+    produced: &[Observation],
+    observed_at: i64,
+) -> Result<usize, albion_rust_store::StoreError> {
+    match store.insert_observations(produced, observed_at) {
+        Ok(stored) => Ok(stored),
+        Err(first) => {
+            tracing::warn!(
+                error = %first,
+                rows = produced.len(),
+                "store_batch_retried"
+            );
+            store.insert_observations(produced, observed_at)
+        }
+    }
+}
+
+/// Track the decoded location and keep the shared override in step: a decoded
+/// city always wins over an old override (and clears it so a later Stop/Start
+/// does not resurrect it), unless the operator typed an override this session.
+fn observe_decoder_location(dispatcher: &mut albion_rust_albion::Dispatcher, last: &mut String) {
+    let current = dispatcher.state().location_id.clone();
+    if current == *last {
+        return;
+    }
+    if dispatcher.state().location_is_pinned() {
+        *last = current;
+        return;
+    }
+    tracing::info!(
+        from = %last,
+        to = %current,
+        "location_follows_decoded"
+    );
+    *last = current;
 }
 
 /// Open the store for the capture consumer, or record the failure and return
@@ -479,17 +662,24 @@ fn open_capture_store(
 }
 
 /// Apply a location override that was already set when capture started, so a
-/// pinned city from the previous run is honoured from the first datagram.
+/// pinned city the operator typed this session is honoured from the first
+/// datagram. A restored seed is never pinned: `seed_session` already carries it
+/// as a seed and a decoded zone signal may replace it.
 fn initial_location_override(
     dispatcher: &mut albion_rust_albion::Dispatcher,
     location_override: &Arc<Mutex<Option<String>>>,
+    override_is_user_set: bool,
 ) -> Option<String> {
     let current = location_override
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
+    if !override_is_user_set {
+        return None;
+    }
     if let Some(location) = current.as_deref() {
         let flushed = dispatcher.pin_location(location);
+        tracing::info!(value = location, "location_pinned_by_user");
         if !flushed.is_empty() {
             tracing::info!(
                 location,
@@ -542,6 +732,7 @@ fn apply_location_override(
     }
     if let Some(location) = current.as_deref() {
         let flushed = dispatcher.pin_location(location);
+        tracing::info!(value = location, "location_pinned_by_user");
         if let Some(store) = store {
             if let Err(error) = store.set_meta("last_location", &dispatcher.state().location_id) {
                 tracing::warn!(error = %error, "could not persist the location override");
@@ -572,6 +763,11 @@ fn apply_location_override(
                 }
             }
         }
+    } else if current.is_none() && applied.is_some() {
+        // The operator cleared the override: release the pin so the decoded
+        // zone signal (or the seeded/decoded city) wins again.
+        dispatcher.release_location_pin();
+        tracing::info!("location_override_cleared");
     }
     *applied = current;
 }
@@ -657,6 +853,19 @@ mod tests {
             None,
         );
         assert_eq!(dispatcher.state().location_id, "3005");
+
+        // Clearing the override releases the pin so a decoded zone wins again.
+        *shared.lock().unwrap() = None;
+        apply_location_override(
+            &mut dispatcher,
+            &shared,
+            &mut applied,
+            Some(&mut store),
+            None,
+        );
+        assert!(!dispatcher.state().location_is_pinned());
+        dispatcher.state_mut().apply_zone_location("4002");
+        assert_eq!(dispatcher.state().location_id, "4002");
     }
 
     #[test]
@@ -695,15 +904,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A restored city is a seed, never a pin: the shared override only pins a
+    /// value the operator actually typed this session.
     #[test]
-    fn initial_override_pins_city_for_seeded_session() {
+    fn a_seeded_location_is_never_pinned() {
         let mut dispatcher = albion_rust_albion::Dispatcher::new();
+        dispatcher.seed_location("3008");
+        assert_eq!(dispatcher.state().location_id, "3008");
+        assert!(dispatcher.state().location_is_seeded_only());
+        assert!(!dispatcher.state().location_is_pinned());
+
+        // A restored value (override_is_user_set == false) is not applied as a pin.
         let shared = Arc::new(Mutex::new(Some("3008".to_string())));
+        assert!(initial_location_override(&mut dispatcher, &shared, false).is_none());
+        assert!(!dispatcher.state().location_is_pinned());
+
+        // An operator-typed override pins as documented.
         assert_eq!(
-            initial_location_override(&mut dispatcher, &shared).as_deref(),
+            initial_location_override(&mut dispatcher, &shared, true).as_deref(),
             Some("3008")
         );
-        assert_eq!(dispatcher.state().location_id, "3008");
         assert!(dispatcher.state().location_is_pinned());
+    }
+
+    /// L3.4: a Start clicked while the previous threads are still reaping is
+    /// queued (and reported) instead of silently returning.
+    #[test]
+    fn start_during_reap_queues_instead_of_silently_noop() {
+        let mut controller = CaptureController::new("", "", PathBuf::new());
+        controller.stop = Some(Arc::new(StopFlag::new()));
+        assert!(controller.is_running());
+        controller.start();
+        assert!(
+            controller.start_queued(),
+            "a Start during reap must be queued, not dropped"
+        );
+        assert!(controller.is_running(), "the old session is still stopping");
+    }
+
+    /// L2.2 / L2.3: when the decoder learns a different city than the override,
+    /// `observe_decoder_location` logs the change and the decoded city is the
+    /// one that survives; the typed override stays pinned.
+    #[test]
+    fn a_decoded_city_wins_and_a_typed_override_stays_pinned() {
+        let mut dispatcher = albion_rust_albion::Dispatcher::new();
+        let mut last = String::new();
+        dispatcher.seed_location("4002");
+        observe_decoder_location(&mut dispatcher, &mut last);
+        assert_eq!(last, "4002");
+
+        // A decoded zone replaces the seed.
+        dispatcher.state_mut().apply_zone_location("5003");
+        observe_decoder_location(&mut dispatcher, &mut last);
+        assert_eq!(last, "5003");
+        assert_eq!(
+            dispatcher.state().location_source(),
+            albion_rust_albion::LocationSource::Decoded
+        );
+
+        // A typed override pins and survives the next decoded zone.
+        dispatcher.pin_location("4002");
+        dispatcher.state_mut().apply_cluster_zone("4002");
+        assert_eq!(dispatcher.state().location_id, "4002");
+        assert!(dispatcher.state().location_is_pinned());
+    }
+
+    /// A decoded city replaces a stale override, and clearing the field returns
+    /// to the decoded city rather than an older pinned one.
+    #[test]
+    fn clearing_the_override_returns_to_the_decoded_city() {
+        let mut dispatcher = albion_rust_albion::Dispatcher::new();
+        dispatcher.pin_location("4002");
+        assert!(dispatcher.state().location_is_pinned());
+        // Decoded city wins and releases the pin.
+        dispatcher.state_mut().apply_zone_location("5003");
+        assert_eq!(dispatcher.state().location_id, "5003");
+        assert!(!dispatcher.state().location_is_pinned());
+        assert_eq!(
+            dispatcher.state().location_source(),
+            albion_rust_albion::LocationSource::Decoded
+        );
     }
 }

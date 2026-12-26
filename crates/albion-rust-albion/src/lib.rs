@@ -28,12 +28,15 @@ pub use code::{
 };
 pub use dedup::{Deduplicator, fnv1a64_hex};
 pub use dispatch::Dispatcher;
-pub use location::{is_known_market_location, is_valid_location, normalize_location_id};
+pub use location::{
+    canonical_city, canonical_location, canonical_market_id, is_known_market_location,
+    is_valid_location, normalize_location_id,
+};
 pub use model::{
     AuctionSource, GoldPricesObservation, HistoryRequest, MarketHistoriesObservation,
     MarketHistoryEntry, MarketOrder, MarketOrdersObservation, Observation, RequestContext,
 };
-pub use state::SessionState;
+pub use state::{LocationSource, SessionState};
 
 pub fn self_check() {
     let _ = albion_rust_core::ServerId::Asia.numeric();

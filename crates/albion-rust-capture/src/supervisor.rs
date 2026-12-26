@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// What the supervisor should do after one capture attempt ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,19 +59,20 @@ pub struct SupervisorStats {
     pub attempts: u32,
     /// Restarts triggered by [`Attempt::Restart`].
     pub restarts: u32,
+    /// True when a stop request cut the backoff sleep short.
+    pub backoff_interrupted: bool,
 }
 
-/// Run `attempt` repeatedly with backoff until it returns [`Attempt::Done`],
-/// `should_stop` becomes true, or `policy.max_restarts` is reached.
-///
-/// `sleep` is injected so tests can run without wall-clock delays. `attempt`
-/// receives the number of restarts already performed (0 for the first run) so a
-/// caller can vary behavior per attempt.
-pub fn supervise<F, S>(
+/// Run `attempt` with an **interruptible** backoff sleep: `stop` is polled every
+/// slice while waiting, so a Stop click is honoured within one slice (100 ms)
+/// instead of blocking for the whole backoff (up to 30 s). `sleep` is injected
+/// for deterministic tests and is called once per slice actually waited.
+pub fn supervise_with_stop<F, S>(
     policy: &RestartPolicy,
     should_stop: impl Fn() -> bool,
     mut attempt: F,
     mut sleep: S,
+    slice: Duration,
 ) -> SupervisorStats
 where
     F: FnMut(u32) -> Attempt,
@@ -100,10 +101,52 @@ where
             delay_ms = delay.as_millis(),
             "restarting capture after backoff"
         );
-        sleep(delay);
+        let mut waited = Duration::ZERO;
+        let mut interrupted = false;
+        while waited < delay {
+            if should_stop() {
+                interrupted = true;
+                break;
+            }
+            let remaining = delay - waited;
+            let step = if slice.is_zero() || slice > remaining {
+                remaining
+            } else {
+                slice
+            };
+            sleep(step);
+            waited += step;
+        }
+        if interrupted || should_stop() {
+            stats.backoff_interrupted = true;
+            debug!("capture_restart_sleep_interrupted");
+            break;
+        }
     }
     stats
 }
+
+/// Run `attempt` repeatedly with backoff until it returns [`Attempt::Done`],
+/// `should_stop` becomes true, or `policy.max_restarts` is reached.
+///
+/// `sleep` is injected so tests can run without wall-clock delays. `attempt`
+/// receives the number of restarts already performed (0 for the first run) so a
+/// caller can vary behavior per attempt.
+pub fn supervise<F, S>(
+    policy: &RestartPolicy,
+    should_stop: impl Fn() -> bool,
+    attempt: F,
+    sleep: S,
+) -> SupervisorStats
+where
+    F: FnMut(u32) -> Attempt,
+    S: FnMut(Duration),
+{
+    supervise_with_stop(policy, should_stop, attempt, sleep, BACKOFF_SLICE)
+}
+
+/// How often the backoff sleep checks the stop flag.
+pub const BACKOFF_SLICE: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 mod tests {
@@ -159,6 +202,38 @@ mod tests {
         let policy = RestartPolicy::default();
         let stats = supervise(&policy, || true, |_| Attempt::Restart, |_| {});
         assert_eq!(stats, SupervisorStats::default());
+    }
+
+    /// L3.5: a stop request cuts the backoff sleep short (polled per slice)
+    /// instead of waiting for the whole delay (up to 30 s).
+    #[test]
+    fn stop_interrupts_the_backoff_sleep() {
+        let policy = RestartPolicy {
+            base: Duration::from_secs(30),
+            max: Duration::from_secs(30),
+            max_restarts: None,
+        };
+        let stopped = Cell::new(false);
+        let slices = RefCell::new(Vec::new());
+        let stats = supervise_with_stop(
+            &policy,
+            || stopped.get(),
+            |_| Attempt::Restart,
+            |delay| {
+                slices.borrow_mut().push(delay);
+                if slices.borrow().len() >= 3 {
+                    stopped.set(true);
+                }
+            },
+            Duration::from_millis(100),
+        );
+        assert!(stats.backoff_interrupted, "stop must interrupt the sleep");
+        assert_eq!(
+            slices.into_inner().len(),
+            3,
+            "the sleep is sliced, not waited in full"
+        );
+        assert_eq!(stats.attempts, 1);
     }
 
     #[test]

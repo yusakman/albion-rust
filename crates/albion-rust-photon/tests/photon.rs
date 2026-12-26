@@ -240,6 +240,35 @@ fn trailing_padding_does_not_discard_first_packet() {
     assert_eq!(report.messages.len(), 1);
 }
 
+/// L3.2: a packet identity change is reported, and `reset()` clears the
+/// partially assembled fragments (a connection change discards them).
+#[test]
+fn a_new_challenge_is_reported_and_reset_clears_the_fragment_cache() {
+    let mut parser = PhotonParser::new();
+    let first = build_fragment_packet(7, 2, 0, 64, 0, &[1u8; 4]);
+    let report = parser.receive_packet(&first).expect("first fragment");
+    assert_eq!(
+        report.identity.map(|identity| identity.challenge),
+        Some(0x0102_0304)
+    );
+    assert_eq!(parser.fragment_stats().pending, 1);
+
+    // A socket reset changes the challenge; the parser reports the new
+    // identity so the consumer can detect it without re-parsing.
+    let mut second = build_packet(&[build_command(
+        CMD_SEND_RELIABLE,
+        &build_message(MSG_EVENT, 1, &[0]),
+    )]);
+    second[8..12].copy_from_slice(&0x0203_0405u32.to_be_bytes());
+    let report = parser.receive_packet(&second).expect("second connection");
+    assert_eq!(
+        report.identity.map(|identity| identity.challenge),
+        Some(0x0203_0405)
+    );
+    assert_eq!(parser.reset(), 1, "the stale fragment is dropped");
+    assert_eq!(parser.fragment_stats().pending, 0);
+}
+
 #[test]
 fn debug_formatting_is_bounded() {
     let mut params = BTreeMap::new();
