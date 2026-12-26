@@ -2293,6 +2293,8 @@ mod tests {
 
     #[test]
     fn passes_are_serialized_by_the_process_lock() {
+        // Other tests in this binary take PASS_LOCK too; take it exclusively,
+        // then prove a second thread cannot enter and that it frees on drop.
         let guard = PASS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let acquired = std::thread::scope(|scope| {
             scope.spawn(|| PASS_LOCK.try_lock().is_ok()).join().unwrap()
@@ -2302,7 +2304,8 @@ mod tests {
             "a second pass must not enter while one is running"
         );
         drop(guard);
-        assert!(PASS_LOCK.try_lock().is_ok());
+        let reacquired = PASS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drop(reacquired);
     }
 
     fn partner_order(observed_at: i64) -> crate::payload::CloudOrder {
