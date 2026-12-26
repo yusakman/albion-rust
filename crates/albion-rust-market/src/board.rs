@@ -1,5 +1,7 @@
 //! Board types: per-city quotes, merge, and the market-tax model.
 
+use std::cmp::Ordering;
+
 use albion_rust_core::ServerId;
 
 /// Where a board's prices came from.
@@ -58,22 +60,27 @@ impl Quote {
         }
     }
 
-    /// Fold two quotes for the same market, keeping the better side of each:
-    /// the cheaper ask and the higher bid. Used for the two location ids a
-    /// city can be captured under, which observe the same order book.
+    /// Fold two quotes for the same market (the two location ids a city can be
+    /// captured under, which observe the same order book).
+    ///
+    /// **Freshness wins:** each side comes from the quote with the newer
+    /// timestamp; only an equal timestamp falls back to the better price (the
+    /// cheaper ask / higher bid). A missing timestamp counts as oldest.
     #[must_use]
     pub fn union(self, other: Self) -> Self {
-        let (cheapest_ask, cheapest_ask_at) = better_min(
+        let (cheapest_ask, cheapest_ask_at) = newest_or_better(
             self.cheapest_ask,
             self.cheapest_ask_at,
             other.cheapest_ask,
             other.cheapest_ask_at,
+            Ordering::Less,
         );
-        let (best_bid, best_bid_at) = better_max(
+        let (best_bid, best_bid_at) = newest_or_better(
             self.best_bid,
             self.best_bid_at,
             other.best_bid,
             other.best_bid_at,
+            Ordering::Greater,
         );
         Self {
             best_bid,
@@ -84,38 +91,29 @@ impl Quote {
     }
 }
 
-fn better_min(
+/// Pick the newer side; on an equal timestamp pick the better price
+/// (`prefer == Ordering::Less` keeps the cheaper ask, `Greater` the higher bid).
+/// A missing timestamp counts as oldest, so a timestamped side always wins.
+fn newest_or_better(
     value_a: Option<i64>,
     at_a: Option<i64>,
     value_b: Option<i64>,
     at_b: Option<i64>,
+    prefer: Ordering,
 ) -> (Option<i64>, Option<i64>) {
     match (value_a, value_b) {
         (Some(price_a), Some(price_b)) => {
-            if price_b < price_a {
-                (Some(price_b), at_b)
-            } else {
+            let a_at = at_a.unwrap_or(i64::MIN);
+            let b_at = at_b.unwrap_or(i64::MIN);
+            let a_wins = match b_at.cmp(&a_at) {
+                Ordering::Greater => false,
+                Ordering::Less => true,
+                Ordering::Equal => price_a.cmp(&price_b) == prefer,
+            };
+            if a_wins {
                 (Some(price_a), at_a)
-            }
-        }
-        (Some(_), None) => (value_a, at_a),
-        (None, Some(_)) => (value_b, at_b),
-        (None, None) => (None, None),
-    }
-}
-
-fn better_max(
-    value_a: Option<i64>,
-    at_a: Option<i64>,
-    value_b: Option<i64>,
-    at_b: Option<i64>,
-) -> (Option<i64>, Option<i64>) {
-    match (value_a, value_b) {
-        (Some(price_a), Some(price_b)) => {
-            if price_b > price_a {
-                (Some(price_b), at_b)
             } else {
-                (Some(price_a), at_a)
+                (Some(price_b), at_b)
             }
         }
         (Some(_), None) => (value_a, at_a),

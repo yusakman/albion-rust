@@ -460,10 +460,9 @@ mod tests {
         assert_eq!(built.board.enchantment_level, 3);
     }
 
-    /// Phase 1.5 (RC-9): a slice is additive, so a later snapshot that no
-    /// longer lists an order does not erase it; the order stays until its own
-    /// `last_seen_at` falls outside the freshness window. A price the newer
-    /// snapshot does list wins over the older observation of the same order.
+    /// Freshness wins: a newer snapshot's order supersedes an older cheaper
+    /// order for the same side, and re-observing the same order with a newer
+    /// price supersedes its older price.
     #[test]
     fn a_newer_snapshot_adds_to_the_listing_and_supersedes_the_same_order() {
         let mut store = Store::open_in_memory().expect("open");
@@ -494,29 +493,16 @@ mod tests {
             )
             .unwrap();
 
-        // Inside the freshness window both orders are in the slice, so the
-        // cheaper older one is still visible (it was not seen to be sold).
+        // Freshness wins: the older order is not erased from the additive
+        // slice, but the newest observation's price is what the board shows.
         let built =
             build_board_with_store(&store, &local_query("T4_SOUL", 0, 0), 200_000).expect("build");
         assert_eq!(built.board.quotes.len(), 1);
-        assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(91));
-
-        // With the staleness cap disabled (`Duration::ZERO`) it never hides the
-        // older row; the additive slice is the trade-off, not a lost snapshot.
-        let mut query = local_query("T4_SOUL", 0, 0);
-        query.max_local_age = Duration::ZERO;
-        let built = build_board_with_store(&store, &query, 200_000).expect("build");
-        assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(91));
-
-        // Once the older order's own `last_seen_at` is past a tight window it
-        // ages out and the newer one is what the board shows.
-        let mut tight = local_query("T4_SOUL", 0, 0);
-        tight.max_local_age = Duration::from_millis(50_000);
-        let built = build_board_with_store(&store, &tight, 200_000).expect("build");
         assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(95));
+        assert_eq!(built.board.quotes[0].quote.cheapest_ask_at, Some(200_000));
 
         // Re-observing the same order with a newer price supersedes its older
-        // price even inside the additive slice.
+        // price.
         store
             .insert_observations(
                 &[Observation::MarketOrders(MarketOrdersObservation {
@@ -533,6 +519,7 @@ mod tests {
         let built =
             build_board_with_store(&store, &local_query("T4_SOUL", 0, 0), 300_000).expect("build");
         assert_eq!(built.board.quotes[0].quote.cheapest_ask, Some(80));
+        assert_eq!(built.board.quotes[0].quote.cheapest_ask_at, Some(300_000));
     }
 
     /// A slice whose newest snapshot is older than `max_local_age` is dropped,

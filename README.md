@@ -608,9 +608,11 @@ The Best-price board folds the market/city/bank zone ids of one city into a
 single row (the same canonical city table as the price checker: `3004`, `3007`
 and `3008` all map to Martlock), so the board never shows a city twice. The
 board's local leg uses the same fold as the price checker, so the two tabs agree.
-`--max-local-age` (default `0`, keep everything) can still hide local
-observations older than N seconds; it is off by default so the Best price tab
-shows everything the price checker shows.
+The newest observation of a scope always wins: across local capture, cloud
+pulls and AODP the tab shows the price with the newest timestamp, and an older
+row is labelled with its age (`2d`) instead of being dropped. `--max-local-age`
+(default `0`, keep everything) is an opt-in CLI cutoff; the desktop view never
+sets one, so the Best price tab shows everything the price checker shows.
 
 In the `Best price` tab the board rebuilds automatically: selecting an item (or
 changing tier, enchantment, quality, source, server or city filter) or new local

@@ -248,15 +248,24 @@ keep dedup but track freshness separately.
   order compete for the newest observation; the other orders of the slice are
   untouched, so a partner's narrow snapshot adds rows instead of replacing the
   listing. Live, Price Checker and the Best local leg all read through this
-  rule, and an order dropped by a later snapshot is hidden only by the 24 h
-  freshness bound. `insert_observations` and `insert_cloud_rows` both upsert on
-  `(server_id, snapshot_hash, order_id)`, so re-observation or a re-pull
-  advances `last_seen_at` without adding a row (a pull that changes nothing is
-  reported as a duplicate, not an update).
-- **`DEFAULT_MAX_LOCAL_AGE` is 24 h**, not zero: a capture older than that is
-  stale and the Best board reports it as a warning instead of presenting it as
-  a live quote. `local_quotes_detailed` returns who was dropped and how old the
-  newest dropped row was (`Duration::ZERO` still disables the cap).
+  rule, and an order dropped by a later snapshot is shown with its age label
+  instead of being hidden. `insert_observations` and `insert_cloud_rows` both
+  upsert on `(server_id, snapshot_hash, order_id)`, so re-observation or a
+  re-pull advances `last_seen_at` without adding a row (a pull that changes
+  nothing is reported as a duplicate, not an update).
+- **Freshness is the ultimate rule (2026-12-27, 0.3.2).** The newest
+  observation of a `(item, canonical city, side)` scope always wins, in every
+  tab and for every source (local capture, cloud pull, AODP), regardless of
+  which player produced it. `local_quotes_detailed`, `price_check::aggregate`,
+  `Quote::union`, `Quote::merge` and `analyze()` prefer the newest timestamp
+  first and only fall back to the better price on an equal timestamp; a
+  missing timestamp counts as oldest. **No age cutoff deletes a row**: an old
+  row is rendered with its age label (`2d`) and flagged in diagnostics. The
+  `max_local_age` field on `BoardQuery` is an opt-in window for callers that
+  ask for one — the desktop view and the `best` CLI pass `Duration::ZERO`
+  (keep everything). The stall watchdog only reports "no observation decoded
+  for the window"; a repeated identical snapshot that only advances
+  `last_seen_at` is healthy.
 - **Shared age helper.** `albion_rust_market::freshness` /
   `age_bucket` / `short_age` produce the label (`5s`/`2m`/`3h`/`4d`) and the
   three-tier freshness bucket rendered by every tab (Live AGE, Price Checker

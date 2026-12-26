@@ -154,6 +154,12 @@ impl CloudStatus {
                 CloudTone::Error,
             );
         }
+        if !self.worker_running {
+            return (
+                "Shared cloud: background sync worker not running — partner rows will not arrive (press Sync now or toggle the cloud off/on)".to_string(),
+                CloudTone::Error,
+            );
+        }
         let Some(record) = self.last_passes.last().cloned() else {
             return (
                 "Shared cloud: waiting for first sync...".to_string(),
@@ -695,6 +701,7 @@ mod tests {
 
         let mut ready = controller.status(&cloud(true, "hunter2"));
         ready.gate = Some(GateState::Open);
+        ready.worker_running = true;
         assert_eq!(ready.line().1, CloudTone::Waiting);
         assert!(ready.line().0.contains("waiting"));
     }
@@ -705,6 +712,7 @@ mod tests {
             enabled: true,
             password_set: true,
             gate: Some(GateState::Rejected),
+            worker_running: true,
             ..CloudStatus::default()
         };
         assert_eq!(status.line().1, CloudTone::Error);
@@ -941,6 +949,7 @@ mod tests {
             enabled: true,
             password_set: true,
             gate: Some(GateState::Open),
+            worker_running: true,
             last_outcome: Some(ok_outcome(now, 0)),
             last_success_at: Some(now),
             now: now + 10_000,
@@ -971,6 +980,7 @@ mod tests {
             enabled: true,
             password_set: true,
             gate: Some(GateState::Open),
+            worker_running: true,
             last_outcome: Some(ok_outcome(now, 0)),
             last_success_at: Some(now),
             now: now + 10_000,
@@ -1002,6 +1012,7 @@ mod tests {
             enabled: true,
             password_set: true,
             gate: Some(GateState::Open),
+            worker_running: true,
             last_success_at: Some(now),
             last_ack_at: Some(now),
             now: now + 4_000,
@@ -1028,6 +1039,7 @@ mod tests {
             enabled: true,
             password_set: true,
             gate: Some(GateState::Open),
+            worker_running: true,
             now: now + 1_000,
             last_passes: vec![PassRecord {
                 push_selected: 12,
@@ -1054,6 +1066,7 @@ mod tests {
             enabled: true,
             password_set: true,
             gate: Some(GateState::Open),
+            worker_running: true,
             last_success_at: Some(now),
             now: now + 1_000,
             last_passes: vec![PassRecord {
@@ -1081,6 +1094,7 @@ mod tests {
             enabled: true,
             password_set: true,
             gate: Some(GateState::Open),
+            worker_running: true,
             last_success_at: Some(now),
             last_pull_landed_at: Some(now),
             now: now + 2_000,
@@ -1112,6 +1126,7 @@ mod tests {
             enabled: true,
             password_set: true,
             gate: Some(GateState::Open),
+            worker_running: true,
             last_success_at: Some(now),
             last_outcome: Some(SyncOutcome {
                 stats: albion_rust_cloud::SyncStats::default(),
@@ -1153,6 +1168,7 @@ mod tests {
             enabled: true,
             password_set: true,
             gate: Some(GateState::Open),
+            worker_running: true,
             passes: 22,
             last_ack_at: Some(now + 6_000),
             last_pull_landed_at: Some(now + 6_000),
@@ -1217,6 +1233,7 @@ mod tests {
             enabled: true,
             password_set: true,
             gate: Some(GateState::Open),
+            worker_running: true,
             last_error: Some("network: timed out".to_string()),
             last_error_kind: Some(SyncErrorKind::Network),
             last_error_step: Some("push batch 2/4".to_string()),

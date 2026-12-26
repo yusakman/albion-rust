@@ -43,6 +43,7 @@ pub struct CaptureStatus {
     last_datagram_ms: AtomicU64,
     generation: AtomicU64,
     last_record_at_ms: AtomicU64,
+    last_observation_at_ms: AtomicU64,
     stalled: std::sync::atomic::AtomicBool,
     last_item: Mutex<Option<CapturedItem>>,
 }
@@ -60,6 +61,7 @@ impl CaptureStatus {
             &self.last_datagram_ms,
             &self.generation,
             &self.last_record_at_ms,
+            &self.last_observation_at_ms,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -77,6 +79,14 @@ impl CaptureStatus {
     #[must_use]
     pub fn last_record_at_ms(&self) -> Option<i64> {
         let value = self.last_record_at_ms.load(Ordering::Relaxed);
+        (value != 0).then_some(value as i64)
+    }
+
+    /// Unix millis of the most recent decoded observation (new rows *or* a
+    /// repeated identical snapshot), or `None` before the first one.
+    #[must_use]
+    pub fn last_observation_at_ms(&self) -> Option<i64> {
+        let value = self.last_observation_at_ms.load(Ordering::Relaxed);
         (value != 0).then_some(value as i64)
     }
 
@@ -497,6 +507,10 @@ fn consume(wiring: ConsumerWiring) {
                     status
                         .observations
                         .fetch_add(produced.len() as u64, Ordering::Relaxed);
+                    status.last_observation_at_ms.store(
+                        unix_millis(SystemTime::now()).max(0) as u64,
+                        Ordering::Relaxed,
+                    );
                     let Some(active_store) = store.as_mut() else {
                         status.store_failed.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -561,10 +575,13 @@ fn consume(wiring: ConsumerWiring) {
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        // Stalled-decoder watchdog: datagrams keep arriving but nothing has been
-        // stored for the stall window (frames rise while records stays flat).
+        // Stalled-decoder watchdog: datagrams keep arriving but the decoder has
+        // produced *nothing* for the stall window (frames rise while
+        // observations stays flat). A repeated identical snapshot advances
+        // `last_seen_at` without inserting a new row and is healthy — it must
+        // not be reported as a wedged decoder.
         let datagrams_seen = status.datagrams.load(Ordering::Relaxed);
-        let idle_since = match status.last_record_at_ms() {
+        let idle_since = match status.last_observation_at_ms() {
             Some(at) => Duration::from_millis((unix_millis(SystemTime::now()) - at).max(0) as u64),
             None => stalled_since.get_or_insert_with(Instant::now).elapsed(),
         };
@@ -577,12 +594,13 @@ fn consume(wiring: ConsumerWiring) {
             tracing::warn!(
                 frames = status.frames(),
                 records = status.records(),
+                observations = status.observations(),
                 datagrams = datagrams_seen,
                 for_ms = idle_since.as_millis(),
                 "capture_stalled"
             );
             *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-                "capture stalled: datagrams are arriving but no market rows are being stored"
+                "capture stalled: datagrams are arriving but no market data is being decoded"
                     .to_string(),
             );
         }
@@ -984,5 +1002,27 @@ mod tests {
             dispatcher.state().location_source(),
             albion_rust_albion::LocationSource::Decoded
         );
+    }
+
+    /// The stall watchdog is driven by "the decoder produced nothing", not by
+    /// "the store inserted 0 new rows": a repeated identical snapshot advances
+    /// `last_seen_at` and produces an observation, so it must not be reported
+    /// as a wedged decoder.
+    #[test]
+    fn a_quiet_market_does_not_trip_the_stall_watchdog() {
+        let status = CaptureStatus::default();
+        assert_eq!(status.last_observation_at_ms(), None);
+
+        // Simulate an observation kept the watchdog fresh (identical snapshot).
+        status
+            .last_observation_at_ms
+            .store(2_000, Ordering::Relaxed);
+        assert_eq!(status.last_observation_at_ms(), Some(2_000));
+        assert_eq!(status.last_record_at_ms(), None);
+
+        // An empty decoder (no observation for the window) leaves it at None so
+        // the caller measures the stall from the last observation it saw.
+        let quiet = CaptureStatus::default();
+        assert_eq!(quiet.last_observation_at_ms(), None);
     }
 }

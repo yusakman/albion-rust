@@ -64,7 +64,7 @@ fn board_query() -> BoardQuery {
         source: PriceSource::Local,
         endpoint: None,
         max_age: std::time::Duration::from_secs(600),
-        max_local_age: albion_rust_market::DEFAULT_MAX_LOCAL_AGE,
+        max_local_age: std::time::Duration::ZERO,
         no_cache: false,
         timeout: std::time::Duration::from_secs(5),
     }
@@ -148,5 +148,86 @@ fn identical_refresh_advances_every_tab_to_the_same_newest_timestamp() {
     assert_eq!(
         live_scope.get(&FreshnessScope::new(ITEM, CITY, Side::Buy)),
         Some(&Some(live_ts))
+    );
+}
+
+/// Freshness wins across the shared cloud: an older cheap local capture plus a
+/// newer (more expensive) cloud row for the same scope must make Live, Price
+/// Checker and the Best board all show the newer price and the newer
+/// timestamp, with no divergence banner.
+#[test]
+fn a_newer_cloud_row_wins_over_an_older_cheaper_local_row_in_every_tab() {
+    use albion_rust_market::{freshness, price_check, report_board_against_live};
+    use albion_rust_store::CloudPushOrder;
+
+    let mut store = Store::open_in_memory().expect("open");
+    let now = 1_700_000_000_000i64;
+    let old_at = now - 2 * 86_400_000;
+    let fresh_at = now - 60_000;
+
+    // Old, cheap local capture: a day-old price the partner already left.
+    store
+        .insert_observations(&[snapshot("old-local")], old_at)
+        .expect("old local insert");
+
+    // Fresh cloud row from the partner, more expensive than the old local one.
+    let pushed = CloudPushOrder {
+        server_id: i64::from(albion_rust_core::server::ServerId::Asia.numeric()),
+        order_id: 99,
+        item_type_id: ITEM.to_string(),
+        item_group_type_id: Some(ITEM.to_string()),
+        location_id: CITY.to_string(),
+        quality_level: QUALITY,
+        enchantment_level: ENCHANT,
+        unit_price_silver: 2_000_000,
+        amount: 1,
+        auction_type: "offer".to_string(),
+        expires: None,
+        source: "cloud:partner:offers".to_string(),
+        observed_at: fresh_at,
+        snapshot_hash: "fresh-cloud".to_string(),
+    };
+    store
+        .insert_cloud_rows(&[pushed], &[], &[])
+        .expect("cloud pull");
+
+    // Live: the fresh cloud order is the newest offer in the slice.
+    let live = store
+        .latest_orders(ITEM, Some(CITY))
+        .expect("live snapshot");
+    let newest_ask = live
+        .iter()
+        .filter(|order| order.auction_type == "offer" && order.location_id == CITY)
+        .max_by_key(|order| order.last_seen_at)
+        .expect("an offer");
+    assert_eq!(newest_ask.last_seen_at, fresh_at);
+    assert_eq!(newest_ask.unit_price_silver, 2_000_000);
+
+    // Price Checker: the fresh cloud offer sets the Thetford row.
+    let rows = price_check(&store, ITEM, Some(QUALITY), Some(ENCHANT)).expect("price check");
+    let thetford = rows
+        .iter()
+        .find(|row| row.city == "Thetford")
+        .expect("Thetford row");
+    assert_eq!(thetford.sell_price, Some(200));
+    assert_eq!(thetford.sell_at, Some(fresh_at));
+
+    // Best board: same price and same newest timestamp, no age cutoff, no banner.
+    let built = build_board_with_store(&store, &board_query(), now).expect("board");
+    let quote = built
+        .board
+        .quotes
+        .iter()
+        .find(|entry| entry.city == "Thetford")
+        .expect("Thetford quote");
+    assert_eq!(quote.quote.cheapest_ask, Some(200));
+    assert_eq!(quote.quote.cheapest_ask_at, Some(fresh_at));
+    assert!(
+        report_board_against_live(&store, &built.board).is_empty(),
+        "Best board agrees with Live"
+    );
+    assert_eq!(
+        freshness(Some(quote.quote.cheapest_ask_at.unwrap()), now).label,
+        "1m"
     );
 }

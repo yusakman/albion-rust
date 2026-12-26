@@ -92,10 +92,14 @@ pub struct LocalQuotes {
     pub newest_skipped_at: Option<i64>,
 }
 
-/// `min_observed_at` drops rows whose `last_seen_at` is older than that cutoff
-/// (unix millis). Freshness is `last_seen_at`, which a repeated identical
-/// snapshot advances, so a still-listed order stays inside the window while a
-/// delisted one ages out. Pass `None` to keep everything.
+/// **Freshness wins:** for each `(city, side)` the observation with the newest
+/// `last_seen_at` determines the side's price; on an equal timestamp the
+/// cheaper ask / higher bid is kept. An older row never outranks a newer one,
+/// however cheap it is.
+///
+/// `min_observed_at` is an opt-in cutoff (unix millis): when set, rows older
+/// than it are skipped and counted in [`LocalQuotes::skipped_stale`]. Pass
+/// `None` to keep everything (the desktop default).
 pub fn local_quotes_detailed(
     store: &Store,
     item_type_id: &str,
@@ -111,6 +115,28 @@ pub fn local_quotes_detailed(
         ask: Option<(i64, i64)>,
         bid: Option<(i64, i64)>,
         location_id: String,
+    }
+
+    /// Keep the newer observation; on a tie keep the cheaper ask.
+    fn keep_newest_min(slot: &mut Option<(i64, i64)>, silver: i64, at: i64) {
+        match slot {
+            Some((price, seen)) if at > *seen || (at == *seen && silver < *price) => {
+                *slot = Some((silver, at));
+            }
+            Some(_) => {}
+            None => *slot = Some((silver, at)),
+        }
+    }
+
+    /// Keep the newer observation; on a tie keep the higher bid.
+    fn keep_newest_max(slot: &mut Option<(i64, i64)>, silver: i64, at: i64) {
+        match slot {
+            Some((price, seen)) if at > *seen || (at == *seen && silver > *price) => {
+                *slot = Some((silver, at));
+            }
+            Some(_) => {}
+            None => *slot = Some((silver, at)),
+        }
     }
 
     let orders = store.latest_orders_scoped(item_type_id, quality_level, enchantment_level)?;
@@ -137,12 +163,8 @@ pub fn local_quotes_detailed(
             sides.location_id.clone_from(&order.location_id);
         }
         match order.auction_type.as_str() {
-            "offer" if sides.ask.is_none_or(|(price, _)| silver < price) => {
-                sides.ask = Some((silver, order.last_seen_at));
-            }
-            "request" if sides.bid.is_none_or(|(price, _)| silver > price) => {
-                sides.bid = Some((silver, order.last_seen_at));
-            }
+            "offer" => keep_newest_min(&mut sides.ask, silver, order.last_seen_at),
+            "request" => keep_newest_max(&mut sides.bid, silver, order.last_seen_at),
             _ => {}
         }
     }
@@ -191,18 +213,17 @@ pub fn local_quotes(
 }
 
 /// True when a local capture exists for `city` that is newer than the quote
-/// currently shown for that side.
+/// currently shown for that side. A side with no shown timestamp counts as
+/// oldest, so a timestamped local capture always wins over an undated one.
 #[must_use]
 fn local_is_newer(local: &CityQuote, quote: &Quote) -> bool {
-    let ask_newer = matches!(
-        (local.quote.cheapest_ask_at, quote.cheapest_ask_at),
-        (Some(local_at), Some(shown_at)) if local_at > shown_at
-    );
-    let bid_newer = matches!(
-        (local.quote.best_bid_at, quote.best_bid_at),
-        (Some(local_at), Some(shown_at)) if local_at > shown_at
-    );
-    ask_newer || bid_newer
+    let newer = |local_at: Option<i64>, shown_at: Option<i64>| match (local_at, shown_at) {
+        (Some(local_at), Some(shown_at)) => local_at > shown_at,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    newer(local.quote.cheapest_ask_at, quote.cheapest_ask_at)
+        || newer(local.quote.best_bid_at, quote.best_bid_at)
 }
 
 /// Cities whose merged board quote is not the newest local capture we hold.
@@ -559,5 +580,66 @@ mod tests {
         )];
 
         assert!(stale_cities(&board, &local).is_empty());
+    }
+
+    /// Freshness wins at the board quote level too: a newer (more expensive)
+    /// observation sets the side's price; the older cheap row is ignored.
+    #[test]
+    fn local_quotes_pick_the_newest_observation_not_the_cheapest() {
+        let mut store = Store::open_in_memory().expect("open");
+        let snapshot = |id, wire: i64| {
+            Observation::MarketOrders(albion_rust_albion::MarketOrdersObservation {
+                source: AuctionSource::Offers,
+                server_id: None,
+                location_id: "0007".to_string(),
+                context: None,
+                snapshot_hash: format!("h{id}"),
+                orders: vec![albion_rust_albion::MarketOrder {
+                    id,
+                    item_type_id: "T4_SOUL".to_string(),
+                    location_id: Some("0007".to_string()),
+                    unit_price_silver: wire,
+                    amount: 1,
+                    auction_type: "offer".to_string(),
+                    ..Default::default()
+                }],
+            })
+        };
+        store
+            .insert_observations(&[snapshot(1, 910_000)], 1_000)
+            .unwrap();
+        store
+            .insert_observations(&[snapshot(2, 2_000_000)], 5_000)
+            .unwrap();
+
+        let quotes = local_quotes(&store, "T4_SOUL", 0, 0, &[], None).unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(
+            quotes[0].quote.cheapest_ask,
+            Some(200),
+            "the newest observation sets the ask, not the older cheaper row"
+        );
+        assert_eq!(quotes[0].quote.cheapest_ask_at, Some(5_000));
+    }
+
+    #[test]
+    fn quote_union_prefers_the_newer_observation() {
+        let older = Quote {
+            best_bid: Some(70),
+            best_bid_at: Some(1_000),
+            cheapest_ask: Some(90),
+            cheapest_ask_at: Some(1_000),
+        };
+        let newer = Quote {
+            best_bid: Some(75),
+            best_bid_at: Some(5_000),
+            cheapest_ask: Some(95),
+            cheapest_ask_at: Some(5_000),
+        };
+        let merged = older.clone().union(newer.clone());
+        assert_eq!(merged.cheapest_ask, Some(95));
+        assert_eq!(merged.cheapest_ask_at, Some(5_000));
+        assert_eq!(merged.best_bid, Some(75));
+        assert_eq!(merged.best_bid_at, Some(5_000));
     }
 }

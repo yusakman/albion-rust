@@ -42,14 +42,24 @@ struct Side {
 }
 
 impl Side {
-    /// Keep the cheapest price; on a tie, add the amount.
+    /// Freshness wins: the newest observation sets the side's price. On an
+    /// equal timestamp the cheaper price wins and the amount at that price is
+    /// added; an older observation is ignored entirely.
     fn observe_min(&mut self, price: i64, amount: i64, at: i64) {
-        match self.price {
-            Some(current) if current < price => {}
-            Some(current) if current == price => {
-                self.amount += amount;
-                self.at = Some(self.at.map_or(at, |previous| previous.max(at)));
+        match (self.price, self.at) {
+            (Some(_), Some(seen)) if at > seen => {
+                self.price = Some(price);
+                self.amount = amount;
+                self.at = Some(at);
             }
+            (Some(current), Some(seen)) if at == seen && price < current => {
+                self.price = Some(price);
+                self.amount = amount;
+            }
+            (Some(current), Some(seen)) if at == seen && price == current => {
+                self.amount += amount;
+            }
+            (Some(_), Some(_)) => {}
             _ => {
                 self.price = Some(price);
                 self.amount = amount;
@@ -58,14 +68,24 @@ impl Side {
         }
     }
 
-    /// Keep the highest price; on a tie, add the amount.
+    /// Freshness wins: the newest observation sets the side's price. On an
+    /// equal timestamp the higher price wins and the amount at that price is
+    /// added; an older observation is ignored entirely.
     fn observe_max(&mut self, price: i64, amount: i64, at: i64) {
-        match self.price {
-            Some(current) if current > price => {}
-            Some(current) if current == price => {
-                self.amount += amount;
-                self.at = Some(self.at.map_or(at, |previous| previous.max(at)));
+        match (self.price, self.at) {
+            (Some(_), Some(seen)) if at > seen => {
+                self.price = Some(price);
+                self.amount = amount;
+                self.at = Some(at);
             }
+            (Some(current), Some(seen)) if at == seen && price > current => {
+                self.price = Some(price);
+                self.amount = amount;
+            }
+            (Some(current), Some(seen)) if at == seen && price == current => {
+                self.amount += amount;
+            }
+            (Some(_), Some(_)) => {}
             _ => {
                 self.price = Some(price);
                 self.amount = amount;
@@ -260,6 +280,10 @@ mod tests {
     }
 
     fn insert(store: &mut Store, orders: Vec<MarketOrder>, hash: &str) {
+        insert_at(store, orders, hash, 1_000);
+    }
+
+    fn insert_at(store: &mut Store, orders: Vec<MarketOrder>, hash: &str, at: i64) {
         store
             .insert_observations(
                 &[Observation::MarketOrders(MarketOrdersObservation {
@@ -270,7 +294,7 @@ mod tests {
                     snapshot_hash: hash.to_string(),
                     orders,
                 })],
-                1_000,
+                at,
             )
             .unwrap();
     }
@@ -531,5 +555,33 @@ mod tests {
             crate::freshness(Some(live_ts), now).label,
             "Price Checker must show the same age as Live"
         );
+    }
+
+    /// Freshness wins: a newer (but more expensive) listing replaces the old
+    /// cheap one; the old cheap row never outranks the fresh price.
+    #[test]
+    fn newer_price_beats_older_cheaper_row() {
+        let mut store = Store::open_in_memory().expect("open");
+        insert_at(
+            &mut store,
+            vec![order(1, "0007", "offer", 910_000, 5)],
+            "old-cheap",
+            1_000,
+        );
+        insert_at(
+            &mut store,
+            vec![order(2, "0007", "offer", 2_000_000, 1)],
+            "new-pricey",
+            5_000,
+        );
+
+        let rows = price_check(&store, "T4_SOUL", Some(1), Some(0)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].sell_price,
+            Some(200),
+            "the newest observation sets the sell price even though the old row is cheaper"
+        );
+        assert_eq!(rows[0].sell_at, Some(5_000));
     }
 }

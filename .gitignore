@@ -23,6 +23,7 @@
 /docs/LIVE_CAPTURE_FIX_*.md
 /docs/FIX_PLAN_*.md
 /docs/FRESHNESS_CLOUD_PLAN_*.md
+/docs/FRESHNESS_WINS_PLAN_*.md
 
 # Root-level scratch binaries / notes
 /*.rs

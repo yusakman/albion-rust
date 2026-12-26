@@ -213,9 +213,25 @@ time** from **freshness**:
   and a cloud row (see `docs/DEVIATIONS.md` "Shared cloud sync") for the same
   order compete for the newest `last_seen_at`, so the newer observation wins
   per order while a narrow snapshot from a partner **adds** its rows instead of
-  replacing the slice. An order dropped by a later snapshot is not removed; it
-  ages out at the freshness bound (`DEFAULT_MAX_LOCAL_AGE`, 24 h). Live, Price
-  Checker and the Best local leg all read through this rule.
+  replacing the slice. Live, Price Checker and the Best local leg all read
+  through this rule.
+- **Freshness is the ultimate rule.** For every `(item, canonical city, side)`
+  scope, the observation with the newest timestamp wins — in every tab (Live,
+  Price Checker, Best board, favorites) and for every source (local capture,
+  cloud pull, AODP), regardless of which player produced it:
+
+  - `local_quotes_detailed`, `price_check::aggregate`, `Quote::union`,
+    `Quote::merge` and `analyze()` pick the newest observation first; an older
+    row never outranks a newer one however cheap it is. Only an equal timestamp
+    falls back to the better price (cheaper ask / higher bid), and a missing
+    timestamp counts as oldest.
+  - **No age cutoff drops a row.** An old row is shown with its age label
+    (`2d`) and reported in diagnostics; it is never deleted from a board or a
+    tab. `BoardQuery::max_local_age` is an opt-in window for callers that ask
+    for one; the desktop view and the `best` CLI pass `Duration::ZERO`.
+  - A repeated identical snapshot advances `last_seen_at` without creating a
+    new row and is healthy — the capture watchdog treats only "no observation
+    decoded" as stalled.
 - **Cross-tab contract.** `albion_rust_market::freshness_report()` compares
   the newest `last_seen_at` per `(canonical city, item, side)` across Live,
   Price Checker and the Best board; on divergence the newest timestamp wins,
@@ -293,12 +309,13 @@ client expects:
   `last_seen_at`, local winning a tie — instead of one snapshot per slice. A
   partner's narrow single-item query therefore **adds** to the city listing
   rather than replacing it, and two players capturing the same market at
-  nearly the same time both contribute. The trade-off is bounded staleness: an
-  order a later snapshot dropped is not removed; it ages out at the shared
-  freshness bound (`albion_rust_market::DEFAULT_MAX_LOCAL_AGE`, 24 h), which
-  `local_quotes_detailed` enforces on `last_seen_at`. The additive query is a
-  range scan on `ix_observed_orders_slice_rank` (schema 7), not a whole-table
-  scan.
+  nearly the same time both contribute. An order a later snapshot dropped is
+  not removed; it stays with its age label until a newer observation for that
+  scope supersedes it (freshness is the rule — see §7 "Freshness is the
+  ultimate rule"). `local_quotes_detailed` only applies a cutoff when a caller
+  explicitly passes one; the desktop passes `Duration::ZERO`. The additive
+  query is a range scan on `ix_observed_orders_slice_rank` (schema 7), not a
+  whole-table scan.
 - **Watermarks** live in local `meta` per `(server, direction)`:
   `cloud_push_watermark:<server>` and `cloud_pull_watermark:<server>`. The
   legacy unsuffixed keys are read once as the seed for the active server and

@@ -47,31 +47,56 @@ pub struct Recommendation {
     pub instant_flip: Option<Flip>,
 }
 
+/// Pick the city for one recommendation.
+///
+/// The economic value still comes first (cheapest ask / cheapest buy order,
+/// highest ask / highest bid), but **freshness breaks a price tie**: when two
+/// cities show the same price the newer observation wins, and a city with no
+/// timestamp loses to one with a timestamp. A stale city never wins a tie.
+/// Among the best-priced cities the choice is the newest; the pick never
+/// silently prefers a stale row over a fresh one at the same price.
+fn pick_city(board: &Board, side: Side, prefer: std::cmp::Ordering) -> Option<CityPrice> {
+    let candidates: Vec<(&CityQuote, i64, Option<i64>)> = board
+        .quotes
+        .iter()
+        .filter_map(|entry| {
+            let (price, at) = match side {
+                Side::Ask => (entry.quote.cheapest_ask?, entry.quote.cheapest_ask_at),
+                Side::Bid => (entry.quote.best_bid?, entry.quote.best_bid_at),
+            };
+            Some((entry, price, at))
+        })
+        .collect();
+    let best_price = candidates
+        .iter()
+        .map(|(_, price, _)| *price)
+        .reduce(|a, b| match prefer {
+            std::cmp::Ordering::Less => a.min(b),
+            _ => a.max(b),
+        })?;
+    let best = candidates
+        .into_iter()
+        .filter(|(_, price, _)| *price == best_price)
+        .max_by_key(|(_, _, at)| at.unwrap_or(i64::MIN))?;
+    Some(city_price(best.0, best.1, best.2))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Ask,
+    Bid,
+}
+
 /// Compute recommendations for `board`, using `tax` for the flip net profit.
 #[must_use]
 pub fn analyze(board: &Board, tax: TaxConfig) -> Recommendation {
-    let buy_order = board
-        .quotes
-        .iter()
-        .filter_map(|quote| quote.quote.best_bid.map(|price| (quote, price)))
-        .min_by_key(|(_, price)| *price)
-        .map(|(quote, price)| city_price(quote, price, quote.quote.best_bid_at));
+    let buy_order = pick_city(board, Side::Bid, std::cmp::Ordering::Less);
 
     let buy_order_suggested = buy_order.as_ref().map(|city| city.price + 1);
 
-    let instant_buy = board
-        .quotes
-        .iter()
-        .filter_map(|quote| quote.quote.cheapest_ask.map(|price| (quote, price)))
-        .min_by_key(|(_, price)| *price)
-        .map(|(quote, price)| city_price(quote, price, quote.quote.cheapest_ask_at));
+    let instant_buy = pick_city(board, Side::Ask, std::cmp::Ordering::Less);
 
-    let sell = board
-        .quotes
-        .iter()
-        .filter_map(|quote| quote.quote.cheapest_ask.map(|price| (quote, price)))
-        .max_by_key(|(_, price)| *price)
-        .map(|(quote, price)| city_price(quote, price, quote.quote.cheapest_ask_at));
+    let sell = pick_city(board, Side::Ask, std::cmp::Ordering::Greater);
 
     let spread = match (&instant_buy, &sell) {
         (Some(buy), Some(sell)) => Some(sell.price - buy.price),
@@ -80,12 +105,7 @@ pub fn analyze(board: &Board, tax: TaxConfig) -> Recommendation {
 
     let flip = build_flip(&instant_buy, &sell, tax);
 
-    let highest_bid = board
-        .quotes
-        .iter()
-        .filter_map(|quote| quote.quote.best_bid.map(|price| (quote, price)))
-        .max_by_key(|(_, price)| *price)
-        .map(|(quote, price)| city_price(quote, price, quote.quote.best_bid_at));
+    let highest_bid = pick_city(board, Side::Bid, std::cmp::Ordering::Greater);
 
     let instant_flip = build_flip(&instant_buy, &highest_bid, tax);
 

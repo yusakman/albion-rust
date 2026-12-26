@@ -42,14 +42,14 @@ pub const DEFAULT_CITIES: [&str; 6] = [
     "Brecilien",
 ];
 
-/// Default age after which a local observation stops counting as a live price.
+/// The shared "stale" presentation threshold: one day, matching the freshness
+/// buckets in [`freshness`].
 ///
-/// A day matches the freshness buckets in [`freshness`]: anything older is
-/// already shown as stale, so the Best board does not silently mix day-old
-/// captures in as if they were live quotes. The store resolves the newest
-/// snapshot per `(location, side, …)` slice and a re-observed snapshot advances
-/// `last_seen_at`, so a currently listed order stays inside this window.
-/// Pass `Duration::ZERO` to disable the cap and keep every location.
+/// This is **not** a default cutoff. Freshness is the rule: the newest
+/// observation of a scope always wins, and an old row is shown with its age
+/// label (`2d`) instead of being deleted. Callers that want a hard local-age
+/// window may opt in through `BoardQuery::max_local_age`; the desktop view and
+/// the `best` CLI pass `Duration::ZERO` (keep everything).
 pub const DEFAULT_MAX_LOCAL_AGE: std::time::Duration = std::time::Duration::from_secs(86_400);
 
 /// AODP `@N` suffix for an enchanted item id (0 enchant has no suffix).

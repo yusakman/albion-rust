@@ -1702,7 +1702,7 @@ impl App {
             source,
             endpoint: None,
             max_age: Duration::from_secs(600),
-            max_local_age: albion_rust_market::DEFAULT_MAX_LOCAL_AGE,
+            max_local_age: Duration::ZERO,
             no_cache: force && source != PriceSource::Local,
             timeout: Duration::from_secs(15),
         };
@@ -2552,7 +2552,7 @@ fn fetch_aodp_into_cache(
         source: PriceSource::Aodp,
         endpoint: None,
         max_age: Duration::ZERO,
-        max_local_age: albion_rust_market::DEFAULT_MAX_LOCAL_AGE,
+        max_local_age: Duration::ZERO,
         no_cache: true,
         timeout: Duration::from_secs(15),
     };
@@ -2659,6 +2659,11 @@ fn waiting_color() -> egui::Color32 {
 
 /// Persistent freshness banner for a tab whose data is older than the Live
 /// snapshot for the active scope. Renders nothing when every tab agrees.
+///
+/// The banner names a real lag only: a scope the tab shows with an older
+/// timestamp than Live's. A scope the tab does not show at all is never listed
+/// (nothing was hidden or dropped — see the freshness rule in
+/// `docs/PROTOCOL.md`).
 fn freshness_banner(ui: &mut egui::Ui, divergences: &[FreshnessDivergence], tab: &str) {
     if divergences.is_empty() {
         return;
@@ -2673,8 +2678,8 @@ fn freshness_banner(ui: &mut egui::Ui, divergences: &[FreshnessDivergence], tab:
         ui.colored_label(
             waiting_color(),
             format!(
-                "{tab} freshness is behind Live and was updated to the newest timestamp \
-                 ({} scope(s)): {summary}",
+                "{tab} has an older row than Live for {} scope(s); the newest timestamp is \
+                 shown: {summary}",
                 divergences.len()
             ),
         );
@@ -2770,7 +2775,7 @@ mod tests {
                 source: PriceSource::Local,
                 endpoint: None,
                 max_age: Duration::from_secs(600),
-                max_local_age: albion_rust_market::DEFAULT_MAX_LOCAL_AGE,
+                max_local_age: Duration::ZERO,
                 no_cache: true,
                 timeout: Duration::from_secs(1),
             },
