@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "albion-rust-albion"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "albion-rust-core",
  "albion-rust-photon",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "albion-rust-aodp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "albion-rust-core",
  "reqwest",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "albion-rust-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "albion-rust-albion",
  "albion-rust-aodp",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "albion-rust-capture"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crossbeam-channel",
  "etherparse",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "albion-rust-cloud"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "albion-rust-albion",
  "albion-rust-core",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "albion-rust-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "albion-rust-market"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "albion-rust-albion",
  "albion-rust-aodp",
@@ -261,14 +261,14 @@ dependencies = [
 
 [[package]]
 name = "albion-rust-photon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "albion-rust-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "albion-rust-albion",
  "albion-rust-core",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "albion-rust-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "albion-rust-albion",
  "albion-rust-capture",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "albion-rust-upload"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "albion-rust-albion",
  "albion-rust-core",
