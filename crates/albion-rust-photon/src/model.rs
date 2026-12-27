@@ -58,6 +58,29 @@ pub struct PacketIdentity {
     pub challenge: i32,
 }
 
+/// Connection key of a Photon stream: the server-issued challenge only.
+///
+/// The header `peerId` is per-direction: the client's datagrams carry the
+/// negotiated peer id while the server's carry `0`, so it flips on every
+/// direction change inside one connection (`peer 0 <-> 9555`). The `challenge`
+/// stays constant for the life of a socket and changes only when the
+/// connection is re-established after a zone change, which is the event the
+/// decoder must reset for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConnectionId {
+    pub challenge: i32,
+}
+
+impl PacketIdentity {
+    /// The connection this packet belongs to (its challenge).
+    #[must_use]
+    pub fn connection(self) -> Option<ConnectionId> {
+        (self.challenge != 0).then_some(ConnectionId {
+            challenge: self.challenge,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketHeader {
     pub identity: PacketIdentity,

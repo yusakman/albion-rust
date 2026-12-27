@@ -301,12 +301,23 @@ keep dedup but track freshness separately.
   whether the shown city was decoded, seeded or pinned.
 - **Both zone signals use one parser.** `opGetGameServerByCluster` (bare zone
   id) and `opChangeCluster`/`opClusterLocation` (`"<location>@<cluster>"`) accept
-  the same forms, including the `@` split.
+  the same forms, including the `@` split. The one deliberate exception is the
+  recurring `opClusterLocation` cluster-metadata poll (`ADCSEASON_12@2026`): as
+  a zone signal an unresolvable head clears the city, as this query it leaves a
+  known city alone — it is a cluster list, not the zone the character stands in.
 - **Connection state resets on a cluster or challenge change.** A zone signal
-  that moves the session (or a Photon packet identity change the Join-based
+  that moves the session (or a Photon connection change the Join-based
   detection cannot see) clears the parser's partial fragment cache, the
   dispatcher's request contexts and its dedup set. Pending snapshots that
   predate the move are dropped, never re-labelled to the new city.
+- **The Photon connection key is the challenge only.** The header `peerId` is
+  per-direction (`0` on server→client datagrams, the negotiated id on the
+  client's own), so it flips inside one connection while the challenge stays
+  constant; the reconnect detector compares the challenge, and a packet with
+  challenge `0` has no connection identity. Before this, each `peerId` flip
+  reset the fragment cache and dedup set, and the 2026-12-27 session logged
+  4,309 `session_reset reason=challenge_change` lines in ~3 minutes with 65
+  fragments dropped and 7 market responses lost in `albion.pcapng`.
 - **Start is queued while the previous threads reap**, instead of silently
   returning; the supervisor's restart backoff sleep polls the stop flag every
   100 ms so Stop is not delayed up to 30 s. A decoder that keeps receiving

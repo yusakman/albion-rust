@@ -194,6 +194,21 @@ impl Dispatcher {
         is_request: bool,
         params: &BTreeMap<u8, Value>,
     ) -> Vec<Observation> {
+        if is_location_code(code) {
+            let raw = match code {
+                OP_CHANGE_CLUSTER | OP_CLUSTER_LOCATION => params.get(&0).and_then(value_as_string),
+                OP_GET_GAME_SERVER_BY_CLUSTER => params.get(&0).and_then(value_as_string),
+                _ => None,
+            };
+            tracing::info!(
+                code,
+                name = operation_name(code).unwrap_or("Unknown"),
+                is_request,
+                raw = raw.as_deref().unwrap_or("<none>"),
+                keys = ?params.keys().copied().collect::<Vec<_>>(),
+                "location_message"
+            );
+        }
         match code {
             OP_JOIN if !is_request => {
                 if self.state.apply_join(params) {
@@ -357,6 +372,14 @@ impl Dispatcher {
         let message_id = params.get(&PARAM_MESSAGE_ID).and_then(value_as_u64);
         let context = self.state.resolve_context(message_id);
         let session_location = self.state.location_id.clone();
+        tracing::info!(
+            source = source.as_str(),
+            raw = raw_orders.len(),
+            message_id = ?message_id,
+            context = context.is_some(),
+            session_location = %session_location,
+            "market_orders_received"
+        );
 
         let mut orders = Vec::with_capacity(raw_orders.len());
         for element in raw_orders {
@@ -384,19 +407,32 @@ impl Dispatcher {
             if raw_orders.is_empty() {
                 return Vec::new();
             }
-            debug!("deferring market orders: no order resolved to a location yet");
+            tracing::info!(
+                source = source.as_str(),
+                raw = raw_orders.len(),
+                session_location = %session_location,
+                pending = self.pending.len(),
+                "market_orders_deferred: no order resolved to a location yet"
+            );
             self.buffer_pending(source, context, raw_orders);
             return Vec::new();
         }
 
         let snapshot_hash = snapshot_hash(source, self.state.server_id, &orders);
         if !self.dedup.observe(snapshot_hash.clone()) {
-            debug!(
+            tracing::info!(
+                source = source.as_str(),
                 orders = orders.len(),
-                "suppressed duplicate market snapshot"
+                "market_orders_suppressed_duplicate"
             );
             return Vec::new();
         }
+        tracing::info!(
+            source = source.as_str(),
+            orders = orders.len(),
+            location = %self.state.location_id,
+            "market_orders_emitted"
+        );
 
         vec![Observation::MarketOrders(MarketOrdersObservation {
             source,
@@ -438,9 +474,25 @@ impl Dispatcher {
     /// Emit any buffered location-less snapshots now that a location is known.
     fn flush_pending(&mut self) -> Vec<Observation> {
         if !self.state.is_valid_location() || self.pending.is_empty() {
+            if !self.pending.is_empty() {
+                tracing::info!(
+                    pending = self.pending.len(),
+                    state = if self.state.is_valid_location() {
+                        "valid"
+                    } else {
+                        "invalid"
+                    },
+                    "pending_orders_waiting_for_location"
+                );
+            }
             return Vec::new();
         }
         let session_location = self.state.location_id.clone();
+        tracing::info!(
+            pending = self.pending.len(),
+            location = %session_location,
+            "pending_orders_flushing"
+        );
         let mut observations = Vec::new();
         for pending in std::mem::take(&mut self.pending) {
             let orders: Vec<MarketOrder> = pending
@@ -478,9 +530,10 @@ impl Dispatcher {
             }));
         }
         if !observations.is_empty() {
-            debug!(
+            tracing::info!(
                 snapshots = observations.len(),
-                "attributed deferred market orders once the location was known"
+                location = %self.state.location_id,
+                "pending_orders_attributed"
             );
         }
         observations
@@ -626,6 +679,14 @@ fn enrich_order(
             order.enchantment_level = context.enchantment;
         }
     }
+    tracing::debug!(
+        item = order.item_type_id.as_str(),
+        location = order.location_id.as_deref().unwrap_or("<none>"),
+        quality = ?order.quality_level,
+        enchantment = ?order.enchantment_level,
+        session_location,
+        "order_enriched"
+    );
 }
 
 fn snapshot_hash(
@@ -648,6 +709,13 @@ fn is_market_orders_shape(params: &BTreeMap<u8, Value>) -> bool {
     params
         .get(&0)
         .is_some_and(|value| matches!(value, Value::StringArray(_)))
+}
+
+fn is_location_code(code: u16) -> bool {
+    matches!(
+        code,
+        OP_JOIN | OP_GET_GAME_SERVER_BY_CLUSTER | OP_CHANGE_CLUSTER | OP_CLUSTER_LOCATION
+    )
 }
 
 /// Whether two raw session location ids resolve to the same market city.
@@ -1038,13 +1106,15 @@ mod tests {
     }
 
     #[test]
-    fn seeded_location_is_invalidated_by_non_city_zone() {
+    fn seeded_location_survives_cluster_location_query() {
         let mut dispatcher = Dispatcher::new();
         dispatcher.state_mut().seed(None, "Volosinov", "3008");
         assert_eq!(dispatcher.state().location_id, "3008");
 
-        // A cluster query whose zone has no city id means the client left the
-        // seeded city; orders from the new zone must not be attributed to it.
+        // `opClusterLocation` is a cluster-metadata poll (`ADCSEASON_12@2026`
+        // is a season/cluster id, not a zone the character stands in), so it
+        // must not clear the seeded city: city market orders ship
+        // `LocationId:null` and would otherwise be dropped as "no location".
         let observations = dispatcher.handle(&response(
             1,
             BTreeMap::from([
@@ -1056,8 +1126,8 @@ mod tests {
             ]),
         ));
         assert!(observations.is_empty());
-        assert_eq!(dispatcher.state().location_id, "");
-        assert!(!dispatcher.state().is_valid_location());
+        assert_eq!(dispatcher.state().location_id, "3008");
+        assert!(dispatcher.state().is_valid_location());
     }
 
     #[test]
@@ -1075,6 +1145,59 @@ mod tests {
             ]),
         ));
         assert_eq!(dispatcher.state().location_id, "");
+    }
+
+    #[test]
+    fn market_orders_are_emitted_after_a_cluster_location_poll() {
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("5003".to_string())),
+            ]),
+        ));
+        assert_eq!(dispatcher.state().location_id, "5003");
+
+        // The poll that previously wiped the city and stalled every market
+        // read until the next `opChangeCluster`.
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                ),
+                (0, Value::String("ADCSEASON_12@2026".to_string())),
+            ]),
+        ));
+        assert_eq!(dispatcher.state().location_id, "5003");
+
+        let observations = dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_AUCTION_GET_OFFERS)),
+                ),
+                (
+                    0,
+                    Value::StringArray(vec![
+                        r#"{"Id":1,"ItemTypeId":"T4_RELIC","UnitPriceSilver":100,"Amount":5,"AuctionType":"offer"}"#
+                            .to_string(),
+                    ]),
+                ),
+            ]),
+        ));
+        assert_eq!(observations.len(), 1);
+        let Observation::MarketOrders(snapshot) = &observations[0] else {
+            panic!("expected market orders");
+        };
+        assert_eq!(snapshot.location_id, "5003");
+        assert_eq!(snapshot.orders[0].location_id(), "5003");
     }
 
     #[test]
@@ -1122,7 +1245,7 @@ mod tests {
             BTreeMap::from([
                 (
                     PARAM_OPERATION_CODE,
-                    Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
                 ),
                 (0, Value::String("ADCSEASON_12@2026".to_string())),
             ]),
@@ -1165,7 +1288,7 @@ mod tests {
                     BTreeMap::from([
                         (
                             PARAM_OPERATION_CODE,
-                            Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                            Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
                         ),
                         (0, Value::String("ADCSEASON_12@2026".to_string())),
                     ]),
@@ -1283,6 +1406,10 @@ mod tests {
     /// L1.5 / L1.6: `opGetGameServerByCluster` (bare zone id) and
     /// `opChangeCluster`/`opClusterLocation` (`<location>@<cluster>`) resolve the
     /// same input identically, including the `@` split.
+    ///
+    /// The one deliberate exception is the unresolvable cluster-metadata poll
+    /// (`ADCSEASON_12@2026`): as a zone signal it clears the city, as the
+    /// recurring cluster query it leaves the known city alone.
     #[test]
     fn zone_and_cluster_signals_resolve_the_same_location() {
         let mut from_zone = Dispatcher::new();
@@ -1292,7 +1419,6 @@ mod tests {
             ("4002@2026", "4002"),
             ("5000", "5000"),
             ("5002@2026", "5002"),
-            ("ADCSEASON_12@2026", ""),
         ] {
             from_zone.handle(&response(
                 1,
@@ -1325,6 +1451,44 @@ mod tests {
                 "opClusterLocation({raw})"
             );
         }
+        // Both signals still share the parser: `opGetGameServerByCluster` with a
+        // non-city cluster leaves the location unknown...
+        let mut zone_only = Dispatcher::new();
+        zone_only.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_GET_GAME_SERVER_BY_CLUSTER)),
+                ),
+                (0, Value::String("ADCSEASON_12@2026".to_string())),
+            ]),
+        ));
+        assert_eq!(zone_only.state().location_id, "");
+        // ...while the same value on the recurring `opClusterLocation` query is
+        // ignored instead of clearing a city the client is still standing in.
+        let mut cluster_only = Dispatcher::new();
+        cluster_only.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("5003".to_string())),
+            ]),
+        ));
+        cluster_only.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                ),
+                (0, Value::String("ADCSEASON_12@2026".to_string())),
+            ]),
+        ));
+        assert_eq!(cluster_only.state().location_id, "5003");
     }
 
     /// L3.1: a cluster change resets the per-connection decoder state: the
@@ -1437,7 +1601,7 @@ mod tests {
             BTreeMap::from([
                 (
                     PARAM_OPERATION_CODE,
-                    Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
                 ),
                 (0, Value::String("ADCSEASON_12@2026".to_string())),
             ]),

@@ -18,8 +18,11 @@ pub struct ReceiveReport {
     pub messages: Vec<PhotonMessage>,
     pub encrypted_frames: usize,
     pub ignored_commands: usize,
-    /// Connection identity of the first packet in this datagram (used to
-    /// detect a socket reset that a Join/cluster change cannot see).
+    /// Header identity of the first packet in this datagram (used to detect a
+    /// socket reset that a Join/cluster change cannot see). Compare
+    /// [`PacketIdentity::connection`], not the whole identity: the header
+    /// `peerId` differs by direction (`0` on server→client datagrams) and
+    /// flips inside one connection.
     pub identity: Option<PacketIdentity>,
 }
 

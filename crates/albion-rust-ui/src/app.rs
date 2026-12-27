@@ -26,11 +26,19 @@ use albion_rust_upload::{Queue, QueueDiagnostics};
 use eframe::egui;
 
 #[cfg(feature = "live")]
-use crate::capture::{CaptureController, CapturedItem};
+use crate::capture::{ActionKind, CaptureController, CapturedItem};
 use crate::cloud::{CloudController, CloudTone};
 use crate::icons::{IconCache, icon_cell};
 use crate::media::{MediaReceiver, media_channel};
 use crate::names::NameCache;
+
+/// One row shown in the *Action* tab.
+#[derive(Debug, Clone)]
+struct ActionEntry {
+    kind: &'static str,
+    at: i64,
+    text: String,
+}
 
 /// Store fingerprint last seen by the expensive queries. A cheap poll compares
 /// against `Store::data_version` and only re-runs the searches / price checks
@@ -160,6 +168,7 @@ enum Tab {
     Price,
     Best,
     Live,
+    Action,
 }
 
 /// Best-price board plus what the UI needs to know about the fetch.
@@ -444,6 +453,11 @@ struct App {
     /// Set by the capture waker so the poll picks up captured rows immediately.
     capture_wake: Arc<AtomicBool>,
     active_tab: Tab,
+    /// Latest Action-tab entries, refreshed only when the capture action log
+    /// bumped its generation.
+    action_log: Vec<ActionEntry>,
+    #[cfg(feature = "live")]
+    action_generation: u64,
     item_query: String,
     location_filter: Option<String>,
     orders: Vec<StoredOrder>,
@@ -531,6 +545,9 @@ impl App {
             cloud_wake: Arc::new(AtomicBool::new(false)),
             capture_wake: Arc::new(AtomicBool::new(false)),
             active_tab: Tab::Price,
+            action_log: Vec::new(),
+            #[cfg(feature = "live")]
+            action_generation: 0,
             item_query: String::new(),
             location_filter: None,
             orders: Vec::new(),
@@ -1129,6 +1146,91 @@ impl App {
         self.start_best_fetch(self.ctx.clone(), false);
     }
 
+    /// Pull the Action tab's entry list when the capture log bumped its
+    /// generation (or capture is not running, so a stopped/restarted session
+    /// clears it).
+    #[cfg(feature = "live")]
+    fn refresh_action_log(&mut self) {
+        let generation = self.capture.status().action_generation();
+        if generation != self.action_generation {
+            self.action_generation = generation;
+            self.action_log = self
+                .capture
+                .status()
+                .action_log()
+                .into_iter()
+                .map(|entry| ActionEntry {
+                    kind: action_kind_label(entry.kind),
+                    at: entry.at,
+                    text: entry.text,
+                })
+                .collect();
+        }
+    }
+
+    /// The Action tab's left column: a short legend describing the four flow
+    /// steps, plus capture state and a clear button.
+    fn action_form(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Action");
+        ui.label(
+            "Step-by-step trace of the live capture flow. Use this to see where \
+             a market read breaks.",
+        );
+        ui.separator();
+        ui.label("1. Your location is ...  — when the market reports your city");
+        ui.label("2. Fetching the data  — a market response arrived");
+        ui.label("3. Data is fetched  — the rows landed in the local store");
+        ui.label("4. You fetched <item>  — an item's orders were stored");
+        ui.separator();
+        #[cfg(feature = "live")]
+        {
+            let status = self.capture.status();
+            ui.label(format!(
+                "capture: {}",
+                if self.capture.is_running() {
+                    "running"
+                } else {
+                    "stopped"
+                }
+            ));
+            ui.label(format!(
+                "datagrams: {}   frames: {}   records: {}",
+                status.datagrams(),
+                status.frames(),
+                status.records()
+            ));
+            ui.label(format!(
+                "location: {}",
+                self.session.location.as_deref().unwrap_or("-")
+            ));
+            if ui.button("Clear log").clicked() {
+                self.action_log.clear();
+            }
+        }
+        #[cfg(not(feature = "live"))]
+        {
+            ui.label("Live capture is not built into this binary.");
+        }
+    }
+
+    /// The Action tab's main area: the step log, newest first.
+    fn action_view(&mut self, ui: &mut egui::Ui) {
+        if self.action_log.is_empty() {
+            ui.label("No actions yet. Start capture and open the market in Albion.");
+            return;
+        }
+        let now = unix_millis(std::time::SystemTime::now());
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for entry in &self.action_log {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(age_label(entry.at, now).0);
+                    ui.label(format!("[{}]", entry.kind));
+                    ui.label(&entry.text);
+                });
+            }
+        });
+    }
+
     /// The diagnostic bundle copied by the header's *Copy diagnostics* action:
     /// version, db path, capture counters, cloud status, last error, and the
     /// recent log lines. Never includes the cloud password.
@@ -1308,6 +1410,7 @@ impl eframe::App for App {
                 }
                 self.live_item = self.capture.status().last_item();
             }
+            self.refresh_action_log();
         }
         if cloud_woke || capture_woke {
             self.dirty = true;
@@ -1340,11 +1443,13 @@ impl eframe::App for App {
                 Tab::Live => self.side_panel(ui),
                 Tab::Best => self.best_form(ui),
                 Tab::Price => self.price_form(ui),
+                Tab::Action => self.action_form(ui),
             });
         egui::CentralPanel::default().show(ui, |ui| match self.active_tab {
             Tab::Live => self.snapshot_table(ui),
             Tab::Best => self.best_results(ui),
             Tab::Price => self.price_results(ui),
+            Tab::Action => self.action_view(ui),
         });
     }
 }
@@ -1357,6 +1462,7 @@ impl App {
             ui.selectable_value(&mut self.active_tab, Tab::Price, "Price checker");
             ui.selectable_value(&mut self.active_tab, Tab::Best, "Best price");
             ui.selectable_value(&mut self.active_tab, Tab::Live, "Live");
+            ui.selectable_value(&mut self.active_tab, Tab::Action, "Action");
             ui.separator();
             let raw_location = self.session.location.as_deref();
             let location_label = raw_location.map_or_else(|| "-".to_string(), city_or_raw);
@@ -2731,6 +2837,12 @@ fn age_label(at: i64, now: i64) -> (String, egui::Color32) {
     (age.label, age_color(age.bucket))
 }
 
+/// Static label for an Action tab step.
+#[cfg(feature = "live")]
+fn action_kind_label(kind: ActionKind) -> &'static str {
+    kind.label()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2940,6 +3052,9 @@ mod tests {
                 cloud_wake: Arc::new(AtomicBool::new(false)),
                 capture_wake: Arc::new(AtomicBool::new(false)),
                 active_tab: Tab::Price,
+                action_log: Vec::new(),
+                #[cfg(feature = "live")]
+                action_generation: 0,
                 item_query: String::new(),
                 location_filter: None,
                 orders: Vec::new(),

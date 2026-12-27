@@ -153,6 +153,31 @@ impl SessionState {
         self.apply_location_signal(raw)
     }
 
+    /// Apply an `opClusterLocation` value: a cluster-metadata query, not a
+    /// zone report.
+    ///
+    /// The client polls this operation continuously (e.g. `"ADCSEASON_12@2026"`
+    /// — a season/cluster id) while standing in a city. Such a value never
+    /// resolves to a zone the character is standing in, so it must **not**
+    /// invalidate a city learned from a real zone signal: doing so leaves the
+    /// session location empty and every city market snapshot (which ships
+    /// `LocationId:null`) gets dropped as "no location" until a fresh
+    /// `opChangeCluster` arrives. A value whose `@`-head *is* a resolvable
+    /// location (e.g. `"5003@2026"`) still updates the session location
+    /// exactly like the shared parser resolves it.
+    pub fn apply_cluster_location_query(&mut self, raw: &str) -> bool {
+        let location = location_from_cluster_param(raw);
+        if location.is_empty() {
+            tracing::info!(
+                raw,
+                kept = %self.location_id,
+                "location_query_ignored"
+            );
+            return false;
+        }
+        self.apply_location_signal(raw)
+    }
+
     /// Shared zone parser for both `opGetGameServerByCluster` (bare zone id)
     /// and `opChangeCluster`/`opClusterLocation` (`"<location>@<cluster>"`).
     /// Both entry points must resolve identical inputs identically.
@@ -242,12 +267,13 @@ impl SessionState {
 
     /// Apply the cluster/location query (`param 0` = `"<location>@<cluster>"`).
     ///
-    /// A cluster query names the *current* zone. When the zone head is not a
-    /// city location (wild, mists, or an unknown cluster) the city is left, so
-    /// a seeded/stale city location is invalidated rather than reused.
+    /// A resolvable zone head replaces the session location. A value that
+    /// resolves to no city (the recurring cluster-metadata poll such as
+    /// `"ADCSEASON_12@2026"`) leaves the current city untouched — it is a
+    /// query, not a zone-leave signal.
     pub fn apply_cluster_location(&mut self, params: &std::collections::BTreeMap<u8, Value>) {
         if let Some(raw) = params.get(&0).and_then(value_as_string) {
-            self.apply_cluster_zone(&raw);
+            self.apply_cluster_location_query(&raw);
         }
     }
 
@@ -516,13 +542,13 @@ mod tests {
         let mut state = SessionState::new();
         state.apply_cluster_location(&params(&[(0, Value::String("3005@2026".to_string()))]));
         assert_eq!(state.location_id, "3005");
-        // A different zone (even one whose head is not a city) replaces the
-        // previous location; an unresolvable zone invalidates it.
+        // The recurring cluster-metadata poll has no city head; it is a query,
+        // not a zone-leave signal, so the learned city must survive it.
         state.apply_cluster_location(&params(&[(
             0,
             Value::String("ADCSEASON_12@2026".to_string()),
         )]));
-        assert_eq!(state.location_id, "");
+        assert_eq!(state.location_id, "3005");
     }
 
     #[test]

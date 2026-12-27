@@ -260,6 +260,14 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     logging::install_panic_hook();
     logging::init(cli.verbose);
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        log = %logging::active_log_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "(stderr only)".to_string()),
+        verbose = cli.verbose,
+        "app_starting"
+    );
 
     let config = load_config(cli.config.as_deref())?;
     let command = match cli.command {

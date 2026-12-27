@@ -4,6 +4,54 @@ use albion_rust_photon::model::PhotonError;
 use albion_rust_photon::parser::{PhotonParser, calculate_crc};
 use albion_rust_photon::{MessageKind, Value, deserialize_parameter_table, format_params};
 
+/// The capture interleaves the client's datagrams (`peer_id != 0`) with the
+/// client's own replies (`peer_id == 0`) inside one connection, so the header
+/// peer id is not a connection key: only the challenge is.
+#[test]
+fn connection_key_is_the_challenge_not_the_header_peer_id() {
+    let mut parser = PhotonParser::new();
+    let mut client_packet = build_packet(&[build_command(
+        CMD_SEND_RELIABLE,
+        &build_message(MSG_EVENT, 1, &[0]),
+    )]);
+    client_packet[0..2].copy_from_slice(&9555i16.to_be_bytes());
+    let mut reply = build_packet(&[build_command(
+        CMD_SEND_RELIABLE,
+        &build_message(MSG_RESPONSE, 2, &[0]),
+    )]);
+    reply[0..2].copy_from_slice(&0i16.to_be_bytes());
+
+    let first = parser
+        .receive_packet(&client_packet)
+        .expect("client packet");
+    let second = parser.receive_packet(&reply).expect("peer_id=0 reply");
+    let first_connection = first
+        .identity
+        .and_then(albion_rust_photon::PacketIdentity::connection)
+        .expect("challenge 0x01020304 is a connection id");
+    let second_connection = second
+        .identity
+        .and_then(albion_rust_photon::PacketIdentity::connection)
+        .expect("challenge 0x01020304 is a connection id");
+    assert_eq!(
+        first_connection, second_connection,
+        "a peer_id flip inside one challenge must not read as a new connection"
+    );
+
+    // The same reply with a zero challenge has no connection identity at all.
+    let mut challenge_zero = reply.clone();
+    challenge_zero[8..12].copy_from_slice(&0i32.to_be_bytes());
+    let report = parser
+        .receive_packet(&challenge_zero)
+        .expect("zero challenge");
+    assert_eq!(
+        report
+            .identity
+            .and_then(albion_rust_photon::PacketIdentity::connection),
+        None
+    );
+}
+
 const TYPE_STRING: u8 = 7;
 const TYPE_INT_ZERO: u8 = 30;
 const TYPE_DICTIONARY: u8 = 20;

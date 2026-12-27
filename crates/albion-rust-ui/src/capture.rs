@@ -30,6 +30,42 @@ pub struct CapturedItem {
     pub observed_at: i64,
 }
 
+/// Which step of the capture → store flow an [`ActionLogEntry`] describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    /// The session location the game reported (when a market is opened).
+    Location,
+    /// A market response arrived and its data is being fetched/stored.
+    Fetching,
+    /// A market response was stored (rows landed in the live store).
+    Fetched,
+    /// An item's orders were stored (unique per item, not per order row).
+    ItemFetched,
+}
+
+impl ActionKind {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Location => "Location",
+            Self::Fetching => "Fetching",
+            Self::Fetched => "Fetched",
+            Self::ItemFetched => "Item",
+        }
+    }
+}
+
+/// One row of the *Action* tab: a step of the live capture flow with the time
+/// it happened, newest first when displayed.
+#[derive(Debug, Clone)]
+pub struct ActionLogEntry {
+    pub kind: ActionKind,
+    pub at: i64,
+    pub text: String,
+}
+
+const MAX_ACTION_LOG_ENTRIES: usize = 400;
+
 /// Live counters shared between the capture threads and the UI thread.
 #[derive(Debug, Default)]
 pub struct CaptureStatus {
@@ -48,6 +84,9 @@ pub struct CaptureStatus {
     resets: AtomicU64,
     last_reset_reason: Mutex<Option<&'static str>>,
     last_item: Mutex<Option<CapturedItem>>,
+    action_log: Mutex<std::collections::VecDeque<ActionLogEntry>>,
+    action_generation: AtomicU64,
+    last_action_location: Mutex<String>,
 }
 
 impl CaptureStatus {
@@ -65,6 +104,7 @@ impl CaptureStatus {
             &self.last_record_at_ms,
             &self.last_observation_at_ms,
             &self.resets,
+            &self.action_generation,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -74,6 +114,47 @@ impl CaptureStatus {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         *self.last_item.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.action_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.last_action_location
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.action_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn push_action(&self, kind: ActionKind, text: impl Into<String>) {
+        let mut log = self.action_log.lock().unwrap_or_else(|e| e.into_inner());
+        if log.len() >= MAX_ACTION_LOG_ENTRIES {
+            log.pop_front();
+        }
+        log.push_back(ActionLogEntry {
+            kind,
+            at: unix_millis(SystemTime::now()),
+            text: text.into(),
+        });
+        self.action_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A copy of the Action tab entries, newest first.
+    #[must_use]
+    pub fn action_log(&self) -> Vec<ActionLogEntry> {
+        self.action_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .cloned()
+            .collect()
+    }
+
+    /// Monotonic counter bumped each time the Action log changes, so the UI can
+    /// skip re-reading it every frame.
+    #[must_use]
+    pub fn action_generation(&self) -> u64 {
+        self.action_generation.load(Ordering::Relaxed)
     }
 
     /// Number of decoder resets since capture started (a reset that clears the
@@ -469,11 +550,24 @@ fn consume(wiring: ConsumerWiring) {
     let mut parser = albion_rust_photon::PhotonParser::new();
     let mut dispatcher = albion_rust_albion::Dispatcher::new();
     let mut store = open_capture_store(&db_path, &status, &last_error);
+    tracing::info!(
+        log = %albion_rust_core::logging::active_log_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "(stderr only)".to_string()),
+        db = %db_path.display(),
+        override_is_user_set,
+        "capture_starting"
+    );
     seed_session(&mut dispatcher, store.as_ref());
+    tracing::info!(
+        seeded_location = %dispatcher.state().location_id,
+        seeded_source = dispatcher.state().location_source().label(),
+        "capture_seeded"
+    );
     let mut applied_override: Option<String> =
         initial_location_override(&mut dispatcher, &location_override, override_is_user_set);
     let mut last_meta = Instant::now();
-    let mut last_identity: Option<albion_rust_photon::PacketIdentity> = None;
+    let mut last_connection: Option<albion_rust_photon::ConnectionId> = None;
     let mut decoder_location = String::new();
     let mut stalled_since: Option<Instant> = None;
     let mut last_store_errors = 0u64;
@@ -509,23 +603,16 @@ fn consume(wiring: ConsumerWiring) {
                         continue;
                     }
                 };
-                if let Some(identity) = report.identity
-                    && let Some(previous) = last_identity
-                    && previous != identity
-                {
-                    let dropped = parser.reset();
-                    dispatcher.reset_for_reconnect("challenge_change");
-                    status.record_reset("challenge_change");
-                    tracing::info!(
-                        dropped_fragments = dropped,
-                        peer_id = identity.peer_id,
-                        challenge = identity.challenge,
-                        "session_reset reason=challenge_change"
-                    );
-                }
-                if report.identity.is_some() {
-                    last_identity = report.identity;
-                }
+                let connection = report
+                    .identity
+                    .and_then(albion_rust_photon::PacketIdentity::connection);
+                apply_connection_change(
+                    &connection,
+                    &mut last_connection,
+                    &mut parser,
+                    &mut dispatcher,
+                    &status,
+                );
                 status
                     .encrypted_frames
                     .fetch_add(report.encrypted_frames as u64, Ordering::Relaxed);
@@ -533,9 +620,11 @@ fn consume(wiring: ConsumerWiring) {
                     status.frames.fetch_add(1, Ordering::Relaxed);
                     let produced = dispatcher.handle(&message);
                     observe_decoder_location(&mut dispatcher, &mut decoder_location);
+                    report_location_action(&status, &dispatcher);
                     if produced.is_empty() {
                         continue;
                     }
+                    report_market_actions(&status, &produced);
                     status
                         .observations
                         .fetch_add(produced.len() as u64, Ordering::Relaxed);
@@ -565,6 +654,7 @@ fn consume(wiring: ConsumerWiring) {
                                         observed_at,
                                     });
                             }
+                            report_stored_action(&status, &produced);
                             status.generation.fetch_add(1, Ordering::Relaxed);
                             if let Some(waker) = waker.as_ref() {
                                 waker();
@@ -662,6 +752,48 @@ fn insert_with_retry(
             store.insert_observations(produced, observed_at)
         }
     }
+}
+
+/// Reset the decoder state when the Photon connection changes.
+///
+/// A connection is identified by its challenge (`PacketIdentity::connection`),
+/// not by the header `peerId`: the client's datagrams carry the negotiated peer
+/// id while the server's carry `0`, so the `peerId` flips on every direction
+/// change inside one connection. Comparing the whole identity reads every flip
+/// as a reconnect and wipes the fragment cache and dedup set several times a
+/// second. Only a new challenge — a socket re-established after a zone
+/// change — resets.
+fn apply_connection_change(
+    connection: &Option<albion_rust_photon::ConnectionId>,
+    last_connection: &mut Option<albion_rust_photon::ConnectionId>,
+    parser: &mut albion_rust_photon::PhotonParser,
+    dispatcher: &mut albion_rust_albion::Dispatcher,
+    status: &CaptureStatus,
+) {
+    let Some(connection) = connection else {
+        return;
+    };
+    if let Some(previous) = *last_connection
+        && previous != *connection
+    {
+        let dropped = parser.reset();
+        let dropped_pending = dispatcher.reset_for_reconnect("challenge_change");
+        status.record_reset("challenge_change");
+        tracing::info!(
+            dropped_fragments = dropped,
+            dropped_pending,
+            challenge = connection.challenge,
+            previous_challenge = previous.challenge,
+            "session_reset reason=challenge_change"
+        );
+    }
+    if last_connection.is_none() {
+        tracing::info!(
+            challenge = connection.challenge,
+            "capture_identity_established"
+        );
+    }
+    *last_connection = Some(*connection);
 }
 
 /// Track the decoded location and keep the shared override in step: a decoded
@@ -833,6 +965,83 @@ fn persist_session(store: &Option<Store>, dispatcher: &albion_rust_albion::Dispa
     }
 }
 
+/// Log the session location on the Action tab whenever it changes to a real
+/// location (the game reports one when the market is opened/entered).
+fn report_location_action(status: &CaptureStatus, dispatcher: &albion_rust_albion::Dispatcher) {
+    let state = dispatcher.state();
+    let current = state.location_id.clone();
+    if current.is_empty()
+        || current
+            == *status
+                .last_action_location
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+    {
+        return;
+    }
+    let city = city_or_raw(&current);
+    let source = state.location_source().label();
+    *status
+        .last_action_location
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = current.clone();
+    status.push_action(
+        ActionKind::Location,
+        format!("Your location is {city} ({current}, {source})"),
+    );
+}
+
+/// Log the *Fetching the data* step for a batch of decoded market orders.
+fn report_market_actions(status: &CaptureStatus, observations: &[Observation]) {
+    for observation in observations {
+        if let Observation::MarketOrders(snapshot) = observation {
+            let location = city_or_raw(&snapshot.location_id);
+            let orders = snapshot.orders.len();
+            status.push_action(
+                ActionKind::Fetching,
+                format!(
+                    "Fetching the data: {orders} order(s) at {location} ({})",
+                    snapshot.source.as_str()
+                ),
+            );
+        }
+    }
+}
+
+/// Log the *Data is fetched* and per-item *You fetched* steps once the batch
+/// was actually written to the live store.
+fn report_stored_action(status: &CaptureStatus, observations: &[Observation]) {
+    for observation in observations {
+        if let Observation::MarketOrders(snapshot) = observation {
+            let location = city_or_raw(&snapshot.location_id);
+            let orders = snapshot.orders.len();
+            status.push_action(
+                ActionKind::Fetched,
+                format!("Data is fetched: {orders} order(s) at {location}"),
+            );
+            let mut items: Vec<String> = Vec::new();
+            for order in &snapshot.orders {
+                let item = order.item_type_id.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                if !items.iter().any(|seen| seen == item) {
+                    items.push(item.to_string());
+                }
+            }
+            for item in items {
+                status.push_action(ActionKind::ItemFetched, format!("You fetched {item}"));
+            }
+        }
+    }
+}
+
+fn city_or_raw(location: &str) -> String {
+    albion_rust_albion::canonical_city(location)
+        .map(str::to_string)
+        .unwrap_or_else(|| location.to_string())
+}
+
 /// The first market item name + location found in a batch of observations.
 fn market_item(observations: &[Observation]) -> Option<(String, String)> {
     observations
@@ -975,6 +1184,67 @@ mod tests {
             Some("3008")
         );
         assert!(dispatcher.state().location_is_pinned());
+    }
+
+    /// Bug A regression: the game interleaves `peer_id != 0` (client) and
+    /// `peer_id == 0` (server) datagrams inside one challenge. Only a new
+    /// challenge resets the decoder; a peer_id flip must not wipe the fragment
+    /// cache / dedup set.
+    #[test]
+    fn a_peer_id_flip_inside_one_challenge_does_not_reset_the_decoder() {
+        let mut parser = albion_rust_photon::PhotonParser::new();
+        let mut dispatcher = albion_rust_albion::Dispatcher::new();
+        let status = CaptureStatus::default();
+        let mut last_connection = None;
+
+        let client = albion_rust_photon::PacketIdentity {
+            peer_id: 9555,
+            challenge: 0x0102_0304,
+        }
+        .connection();
+        let server = albion_rust_photon::PacketIdentity {
+            peer_id: 0,
+            challenge: 0x0102_0304,
+        }
+        .connection();
+        assert_eq!(client, server, "one challenge is one connection");
+
+        for _ in 0..100 {
+            apply_connection_change(
+                &client,
+                &mut last_connection,
+                &mut parser,
+                &mut dispatcher,
+                &status,
+            );
+            apply_connection_change(
+                &server,
+                &mut last_connection,
+                &mut parser,
+                &mut dispatcher,
+                &status,
+            );
+        }
+        assert_eq!(
+            status.resets(),
+            0,
+            "a peer_id flip must not count as a reconnect"
+        );
+
+        // A real socket reset (new challenge) still resets once.
+        let next = albion_rust_photon::PacketIdentity {
+            peer_id: 20324,
+            challenge: 0x0506_0708,
+        }
+        .connection();
+        apply_connection_change(
+            &next,
+            &mut last_connection,
+            &mut parser,
+            &mut dispatcher,
+            &status,
+        );
+        assert_eq!(status.resets(), 1, "a new challenge is a real reconnect");
     }
 
     /// L3.4: a Start clicked while the previous threads are still reaping is

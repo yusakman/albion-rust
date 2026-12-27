@@ -14,9 +14,9 @@ pub use debug_format::{debug_line, format_hex_compact, format_params, format_val
 pub use deserializer::{deserialize_parameter_table, deserialize_value};
 pub use model::{
     CMD_DISCONNECT, CMD_SEND_FRAGMENT, CMD_SEND_RELIABLE, CMD_SEND_UNRELIABLE,
-    COMMAND_HEADER_LENGTH, FLAG_CRC_ENABLED, FLAG_ENCRYPTED, FRAGMENT_HEADER_LENGTH, MSG_ENCRYPTED,
-    MSG_EVENT, MSG_REQUEST, MSG_RESPONSE, MSG_RESPONSE_ALT, MessageKind, PHOTON_HEADER_LENGTH,
-    PacketHeader, PacketIdentity, PhotonError, PhotonMessage, Value,
+    COMMAND_HEADER_LENGTH, ConnectionId, FLAG_CRC_ENABLED, FLAG_ENCRYPTED, FRAGMENT_HEADER_LENGTH,
+    MSG_ENCRYPTED, MSG_EVENT, MSG_REQUEST, MSG_RESPONSE, MSG_RESPONSE_ALT, MessageKind,
+    PHOTON_HEADER_LENGTH, PacketHeader, PacketIdentity, PhotonError, PhotonMessage, Value,
 };
 pub use parser::{
     FragmentStats, PhotonParser, ReceiveReport, calculate_crc, dump_frame, dump_messages,

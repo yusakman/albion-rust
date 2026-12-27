@@ -139,11 +139,20 @@ session): 11,268 / 11,298 frames decoded, `failed_frames=30`, 0 encrypted.
   from the matching request context.
 - **Session location invalidation**: a zone/cluster signal that does not resolve
   to a city market location (wild, mists, or an unknown cluster — e.g. a
-  `opChangeCluster`/`opClusterLocation` value whose `@`-head is not a numeric or
-  special location id) invalidates the learned/seeded session location. The stale
-  city is cleared and market orders are buffered until a city is learned again
-  or the operator pins one, instead of being attributed to the last city. An
-  operator-pinned location (location override) is exempt and survives zone changes.
+  `opChangeCluster`/`opGetGameServerByCluster` value whose `@`-head is not a
+  numeric or special location id) invalidates the learned/seeded session
+  location. The stale city is cleared and market orders are buffered until a
+  city is learned again or the operator pins one, instead of being attributed to
+  the last city. An operator-pinned location (location override) is exempt and
+  survives zone changes.
+- **`opClusterLocation` (372) is a cluster-metadata query, not a zone report**:
+  the client polls it continuously while standing in a city (e.g.
+  `"ADCSEASON_12@2026"`, a season/cluster id that never resolves to a zone). Its
+  unresolvable value must **not** clear a city learned from a real zone signal,
+  or every city market snapshot (which ships `LocationId:null`) is dropped as
+  "no location" until a fresh `opChangeCluster` arrives. A value whose `@`-head
+  *does* resolve (e.g. `"5003@2026"`) still updates the session location through
+  the shared parser.
 - **Bank and city zone ids resolve to their city.** The session location signal
   reports whichever zone the character stands in, including city bank zones
   (`0006` Bank of Thetford, `1001`, `2003`, `3007`, `4001`, `3006` Bank of
@@ -173,9 +182,18 @@ session): 11,268 / 11,298 frames decoded, `failed_frames=30`, 0 encrypted.
   `5000`-`5003`) is the same market session and keeps the request contexts
   (quality/enchantment fallback), the dedup set and the buffered pending queue,
   so a market open that straddles the transition is not lost. A Photon
-  challenge/peer-id change (socket re-established after a zone change) clears
-  the fragment cache and dedup set but **keeps** the request contexts: they are
+  challenge change (socket re-established after a zone change) clears the
+  fragment cache and dedup set but **keeps** the request contexts: they are
   keyed by the auction `message_id` and stay valid across a reconnect.
+- **The Photon connection key is the challenge, not the header `peerId`.** The
+  header `peerId` is per-direction: the client's datagrams carry the negotiated
+  peer id (e.g. `9555`, `20324`) while the server's carry `0`. The two
+  directions interleave inside one connection, so the `peerId` flips on every
+  direction change while the `challenge` (header offset 8) stays constant for
+  the life of the socket. Comparing the whole `(peerId, challenge)` identity
+  reads each flip as a reconnect and resets the fragment cache and dedup set
+  hundreds of times a minute (a 2026-12-27 session logged 4,309 resets). A
+  packet with challenge `0` has no connection identity.
 - Market-order responses appear on op `81` (offers), `82` (requests), and `83`
   (buy offer); all carry the order array at `param 0`. Which array arrives is not
   guaranteed by op code, so treat any response with a `[]string` at `param 0` as
