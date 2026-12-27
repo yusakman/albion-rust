@@ -18,6 +18,11 @@
 
 # Planning and session-handoff docs (kept local, not published)
 /PLAN.md
+/docs/TEST_PLAN*.md
+/docs/NEXT_SESSION_*.md
+/docs/FIX_PLAN_*.md
+/docs/FRESHNESS_CLOUD_PLAN_*.md
+/docs/FRESHNESS_WINS_PLAN_*.md
 /docs/LOCATION_FRESHNESS_FIX_PLAN_*.md
 /docs/CITY_CHANGE_CAPTURE_FIX_PLAN_*.md
 /docs/CLOUD_SYNC_FIX_PLAN_*.md
