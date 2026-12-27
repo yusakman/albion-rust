@@ -166,6 +166,16 @@ session): 11,268 / 11,298 frames decoded, `failed_frames=30`, 0 encrypted.
   signals, *seeded* from the store's `last_location` on start (a seed is never
   pinned and a decoded signal may replace it), or *pinned* only by an explicit
   operator override. A decoded city releases a pin.
+- **Decoder reset is keyed on the canonical city, not the raw zone id**: the
+  request contexts and the dedup set are cleared only when the session moves to
+  a different **city** (e.g. `0007` Thetford -> `5003` Brecilien). A bounce
+  between a city's zone ids (`0007` market -> `0006` bank -> `0007`, or
+  `5000`-`5003`) is the same market session and keeps the request contexts
+  (quality/enchantment fallback), the dedup set and the buffered pending queue,
+  so a market open that straddles the transition is not lost. A Photon
+  challenge/peer-id change (socket re-established after a zone change) clears
+  the fragment cache and dedup set but **keeps** the request contexts: they are
+  keyed by the auction `message_id` and stay valid across a reconnect.
 - Market-order responses appear on op `81` (offers), `82` (requests), and `83`
   (buy offer); all carry the order array at `param 0`. Which array arrives is not
   guaranteed by op code, so treat any response with a `[]string` at `param 0` as

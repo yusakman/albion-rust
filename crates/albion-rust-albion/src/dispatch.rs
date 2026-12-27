@@ -40,6 +40,10 @@ pub struct Dispatcher {
     /// Session location at the last connection-scoped reset, so a zone signal
     /// that resolves to the same city is a no-op and a different one resets.
     location_at_last_reset: String,
+    /// The city the pending snapshots were buffered in (canonical comparison),
+    /// so a bounce between a city's zone ids keeps them and a real city change
+    /// refuses them.
+    pending_city: String,
     /// Whether the session has ever known a city (so buffered snapshots are
     /// only attributed to the first city learned, never to a later one).
     had_location: bool,
@@ -67,6 +71,7 @@ impl Dispatcher {
             dedup: Deduplicator::new(DEFAULT_DEDUP_CAPACITY),
             pending: Vec::new(),
             location_at_last_reset: String::new(),
+            pending_city: String::new(),
             had_location: false,
         }
     }
@@ -87,7 +92,10 @@ impl Dispatcher {
     pub fn pin_location(&mut self, location: &str) -> Vec<Observation> {
         let was = self.location_at_last_reset.clone();
         self.state.pin_location(location);
-        if !was.is_empty() && was != self.state.location_id {
+        if !was.is_empty()
+            && was != self.state.location_id
+            && !same_city(&was, &self.state.location_id)
+        {
             if !self.pending.is_empty() {
                 tracing::warn!(
                     old = %was,
@@ -99,6 +107,7 @@ impl Dispatcher {
             self.pending.clear();
         }
         self.location_at_last_reset = self.state.location_id.clone();
+        self.pending_city.clone_from(&self.state.location_id);
         self.had_location |= !self.state.location_id.is_empty();
         self.flush_pending()
     }
@@ -121,6 +130,28 @@ impl Dispatcher {
         dropped_pending
     }
 
+    /// Drop only the per-connection fragment/dedup state on a Photon challenge
+    /// or peer-id change (the socket re-established after a zone change).
+    ///
+    /// The request contexts are keyed by the auction `message_id` and stay
+    /// valid across a reconnect: clearing them would lose the quality /
+    /// enchantment fallback for a market response that straddles the
+    /// transition, which is how orders end up with NULL quality and vanish
+    /// from the Best-price board. So a reconnect clears the dedup set and the
+    /// pending queue but keeps the contexts; a real city change clears all
+    /// three (`reset_for_connection`).
+    pub fn reset_for_reconnect(&mut self, reason: &str) -> usize {
+        self.dedup = Deduplicator::new(DEFAULT_DEDUP_CAPACITY);
+        let dropped_pending = self.pending.len();
+        self.pending.clear();
+        tracing::info!(
+            reason,
+            dropped_pending,
+            "session_reset; cleared dedup set and pending queue"
+        );
+        dropped_pending
+    }
+
     /// Release the operator's pin so the next decoded zone signal wins.
     pub fn release_location_pin(&mut self) {
         self.state.release_location_pin();
@@ -130,6 +161,7 @@ impl Dispatcher {
     pub fn seed_location(&mut self, location: &str) {
         self.state.seed(None, "", location);
         self.location_at_last_reset = self.state.location_id.clone();
+        self.pending_city.clone_from(&self.state.location_id);
         self.had_location |= !self.state.location_id.is_empty();
     }
 
@@ -218,13 +250,37 @@ impl Dispatcher {
     /// * A signal that resolves to no city while a city was known leaves the
     ///   city and drops any buffered snapshots (they were browsed in the city
     ///   just left and must never be attributed to a later one).
-    /// * A signal that moves to a different city resets the connection-scoped
+    /// * A signal that moves to a different **city** resets the connection-scoped
     ///   decoder state (request contexts + dedup) so nothing from the previous
-    ///   city pairs with a response in the new one. Buffered snapshots are
-    ///   flushed only when this is the first city learned (a capture started
-    ///   mid-session); otherwise they are refused and dropped.
+    ///   city pairs with a response in the new one. A move inside one city
+    ///   (market -> bank -> hub, e.g. `0007` -> `0006` -> `0007` Thetford) is
+    ///   the same market session: it keeps the request contexts (a request that
+    ///   straddles the transition still pairs), the dedup set and the pending
+    ///   queue. Buffered snapshots are flushed only when this is the first city
+    ///   learned (a capture started mid-session); otherwise they are refused and
+    ///   dropped.
     fn handle_location_signal(&mut self) -> Vec<Observation> {
         let current = self.state.location_id.clone();
+        // Track the city the snapshot attribution belongs to. A bounce inside
+        // one city (market <-> bank <-> hub) is the same market session: keep
+        // the pending queue and let `flush_pending` attribute it, instead of
+        // dropping snapshots buffered while the location was momentarily
+        // unknown.
+        if !self.pending_city.is_empty()
+            && !current.is_empty()
+            && !same_city(&self.pending_city, &current)
+        {
+            if !self.pending.is_empty() {
+                tracing::warn!(
+                    old = %self.pending_city,
+                    new = %current,
+                    rows = self.pending.len(),
+                    "pending_flush_refused zone_changed"
+                );
+                self.pending.clear();
+            }
+            self.pending_city.clone_from(&current);
+        }
         if current == self.location_at_last_reset {
             return self.flush_pending();
         }
@@ -244,14 +300,13 @@ impl Dispatcher {
         if !current.is_empty() {
             self.had_location = true;
         }
-        if !self.pending.is_empty() {
-            tracing::warn!(
-                old = %previous,
-                new = %current,
-                rows = self.pending.len(),
-                "pending_flush_refused zone_changed"
-            );
-            self.pending.clear();
+        // A zone id change that folds to the same city (market <-> bank <-> hub,
+        // market vs city zone) is the same market session, not a connection
+        // reset: keep the request contexts (a request before the bounce still
+        // pairs with its response after it), the dedup set and the pending
+        // queue. Only a real city change re-keys the decoder state.
+        if same_city(&previous, &current) {
+            return self.flush_pending();
         }
         self.reset_for_connection("cluster_change");
         Vec::new()
@@ -593,6 +648,19 @@ fn is_market_orders_shape(params: &BTreeMap<u8, Value>) -> bool {
     params
         .get(&0)
         .is_some_and(|value| matches!(value, Value::StringArray(_)))
+}
+
+/// Whether two raw session location ids resolve to the same market city.
+///
+/// A city can report several zone ids for one market (e.g. `0007` market,
+/// `0006` bank, `0000` hub all fold to Thetford; `5000`-`5003` all fold to
+/// Brecilien). Ids that are genuinely unknown keep their raw value, so two
+/// different unknown ids are distinct.
+fn same_city(previous: &str, current: &str) -> bool {
+    if previous.is_empty() || current.is_empty() {
+        return false;
+    }
+    crate::location::canonical_location(previous) == crate::location::canonical_location(current)
 }
 
 /// Normalize a possibly byte-swapped Albion code (see the Go client's
@@ -1426,5 +1494,156 @@ mod tests {
         };
         assert_eq!(dispatcher.handle(&build()).len(), 1);
         assert_eq!(dispatcher.handle(&build()).len(), 0);
+    }
+
+    /// Bug 1: a jump between two zone ids of the same city (Thetford market
+    /// `0007` -> bank `0006` -> market `0007`) is the same market session. It
+    /// must not reset the decoder state: the request contexts (quality /
+    /// enchant fallback), the dedup set and the pending queue all survive.
+    #[test]
+    fn an_intra_city_bounce_does_not_reset_decoder_state() {
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("0007".to_string())),
+            ]),
+        ));
+        assert_eq!(dispatcher.state().location_id, "0007");
+
+        dispatcher.handle(&request(
+            OP_AUCTION_GET_OFFERS as u8,
+            BTreeMap::from([(PARAM_MESSAGE_ID, Value::Int64(5)), (5, Value::Int64(2))]),
+        ));
+        assert!(dispatcher.state().resolve_context(Some(5)).is_some());
+
+        let offer = || {
+            response(
+                1,
+                BTreeMap::from([
+                    (
+                        PARAM_OPERATION_CODE,
+                        Value::Int64(i64::from(OP_AUCTION_GET_OFFERS)),
+                    ),
+                    (
+                        0,
+                        Value::StringArray(vec![
+                            r#"{"Id":1,"LocationId":"0007","UnitPriceSilver":100,"Amount":5,"AuctionType":"offer"}"#
+                                .to_string(),
+                        ]),
+                    ),
+                ]),
+            )
+        };
+        assert_eq!(dispatcher.handle(&offer()).len(), 1);
+
+        // Walk to the bank (Thetford 0006) and back to the market (0007).
+        for zone in ["0006", "0007"] {
+            dispatcher.handle(&response(
+                1,
+                BTreeMap::from([
+                    (
+                        PARAM_OPERATION_CODE,
+                        Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                    ),
+                    (0, Value::String(zone.to_string())),
+                ]),
+            ));
+            assert!(dispatcher.state().resolve_context(Some(5)).is_some());
+        }
+        assert_eq!(
+            dispatcher.handle(&offer()).len(),
+            0,
+            "the identical snapshot in the same city must still be deduped"
+        );
+    }
+
+    /// A bounce across a city's zone ids does not drop a snapshot buffered
+    /// while the location was momentarily unknown.
+    #[test]
+    fn a_bank_bounce_does_not_drop_pending_snapshots() {
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("0007".to_string())),
+            ]),
+        ));
+        dispatcher.pending.push(PendingOrders {
+            source: AuctionSource::Offers,
+            context: None,
+            orders: vec![MarketOrder {
+                id: 1,
+                item_type_id: "T4_RELIC".to_string(),
+                location_id: Some("0007".to_string()),
+                unit_price_silver: 100,
+                amount: 5,
+                auction_type: "offer".to_string(),
+                ..Default::default()
+            }],
+        });
+        // Walk to the bank: same city (Thetford 0006), pending is kept and
+        // flushed under the new zone id.
+        let flushed = dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("0006".to_string())),
+            ]),
+        ));
+        assert_eq!(flushed.len(), 1);
+        let Observation::MarketOrders(snapshot) = &flushed[0] else {
+            panic!("expected market orders");
+        };
+        assert_eq!(snapshot.location_id, "0006");
+    }
+
+    /// A real city change still resets the decoder state (the existing L3.1
+    /// contract), and Thetford's zone ids fold together for it.
+    #[test]
+    fn a_real_city_change_still_resets_decoder_contexts() {
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CHANGE_CLUSTER)),
+                ),
+                (0, Value::String("0007".to_string())),
+            ]),
+        ));
+        dispatcher.handle(&request(
+            OP_AUCTION_GET_OFFERS as u8,
+            BTreeMap::from([(PARAM_MESSAGE_ID, Value::Int64(5)), (5, Value::Int64(2))]),
+        ));
+        assert!(dispatcher.state().resolve_context(Some(5)).is_some());
+
+        dispatcher.handle(&response(
+            1,
+            BTreeMap::from([
+                (
+                    PARAM_OPERATION_CODE,
+                    Value::Int64(i64::from(OP_CLUSTER_LOCATION)),
+                ),
+                (0, Value::String("5003@2026".to_string())),
+            ]),
+        ));
+        assert_eq!(dispatcher.state().location_id, "5003");
+        assert!(
+            dispatcher.state().resolve_context(Some(5)).is_none(),
+            "a different city drops the previous city's request contexts"
+        );
     }
 }

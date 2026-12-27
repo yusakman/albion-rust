@@ -45,6 +45,8 @@ pub struct CaptureStatus {
     last_record_at_ms: AtomicU64,
     last_observation_at_ms: AtomicU64,
     stalled: std::sync::atomic::AtomicBool,
+    resets: AtomicU64,
+    last_reset_reason: Mutex<Option<&'static str>>,
     last_item: Mutex<Option<CapturedItem>>,
 }
 
@@ -62,11 +64,40 @@ impl CaptureStatus {
             &self.generation,
             &self.last_record_at_ms,
             &self.last_observation_at_ms,
+            &self.resets,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
         self.stalled.store(false, Ordering::Relaxed);
+        *self
+            .last_reset_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         *self.last_item.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Number of decoder resets since capture started (a reset that clears the
+    /// dedup set / pending queue / fragments).
+    #[must_use]
+    pub fn resets(&self) -> u64 {
+        self.resets.load(Ordering::Relaxed)
+    }
+
+    /// The reason of the most recent decoder reset, or `None` before the first.
+    #[must_use]
+    pub fn last_reset_reason(&self) -> Option<&'static str> {
+        *self
+            .last_reset_reason
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn record_reset(&self, reason: &'static str) {
+        self.resets.fetch_add(1, Ordering::Relaxed);
+        *self
+            .last_reset_reason
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(reason);
     }
 
     /// True when datagrams keep arriving but nothing has been stored for the
@@ -483,7 +514,8 @@ fn consume(wiring: ConsumerWiring) {
                     && previous != identity
                 {
                     let dropped = parser.reset();
-                    dispatcher.reset_for_connection("challenge_change");
+                    dispatcher.reset_for_reconnect("challenge_change");
+                    status.record_reset("challenge_change");
                     tracing::info!(
                         dropped_fragments = dropped,
                         peer_id = identity.peer_id,

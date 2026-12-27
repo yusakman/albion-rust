@@ -1111,10 +1111,16 @@ impl App {
         if !self.best.needs_refresh || self.best.item.trim().is_empty() {
             return;
         }
-        if self
-            .best
-            .last_auto
-            .is_some_and(|last| last.elapsed() < Duration::from_millis(1500))
+        // A board that finished for an older store version (the panel's
+        // `local_version` is behind) is a superseded build: bypass the 1.5 s
+        // rate limit so the panel converges on the current store instead of
+        // staying one generation behind while many rows arrive.
+        let superseded = self.best.local_version.is_some() && self.best.local_version != version;
+        if !superseded
+            && self
+                .best
+                .last_auto
+                .is_some_and(|last| last.elapsed() < Duration::from_millis(1500))
         {
             self.ctx.request_repaint_after(Duration::from_millis(250));
             return;
@@ -1132,7 +1138,7 @@ impl App {
             {
                 let status = self.capture.status();
                 Some(format!(
-                    "running={} device={} datagrams={} frames={} records={} failed={} encrypted={} observations={} store_failed={} stalled={} location_source={}",
+                    "running={} device={} datagrams={} frames={} records={} failed={} encrypted={} observations={} store_failed={} stalled={} location={} location_source={} session_resets={} resets_reason={}",
                     self.capture.is_running(),
                     self.capture
                         .resolved_device()
@@ -1145,7 +1151,10 @@ impl App {
                     status.observations(),
                     status.store_failed(),
                     status.is_stalled(),
+                    self.session.location.as_deref().unwrap_or("-"),
                     self.session.source,
+                    status.resets(),
+                    status.last_reset_reason().unwrap_or("-"),
                 ))
             }
             #[cfg(not(feature = "live"))]
@@ -1653,7 +1662,24 @@ impl App {
         match result {
             Ok(built) => {
                 self.best.warning = built.warning;
-                self.best.local_version = Some(built.local_version);
+                // A board that finished after the store moved on is stale: do
+                // not stamp the panel with the version it was built from (that
+                // would hide the mismatch and let the next build race the next
+                // write), and queue a rebuild immediately. This is the "Best
+                // price does not update after fetching many items" bug: many
+                // store writes per second outpace the board build, and the
+                // panel keeps showing one generation behind Live.
+                let current_version = self.data_version.0.unwrap_or(0);
+                if built.local_version == current_version {
+                    self.best.local_version = Some(built.local_version);
+                } else {
+                    self.best.needs_refresh = true;
+                    tracing::debug!(
+                        built_for = built.local_version,
+                        current = current_version,
+                        "best board finished for an older store version; rebuilding"
+                    );
+                }
                 for divergence in &built.freshness {
                     tracing::warn!(
                         item = %divergence.scope.item_type_id,
@@ -3508,5 +3534,85 @@ mod tests {
             albion_rust_market::adopt_price_check_freshness(&mut app.price.rows, &divergences);
         assert_eq!(adopted, 1);
         assert_eq!(app.price.rows[0].sell_at, Some(observed_at));
+    }
+
+    /// Bug 2: a Best board that finishes after the store moved on must not
+    /// stamp the panel with its old version — otherwise the "local data
+    /// changed" banner sticks and the panel stays one generation behind Live
+    /// while many items are fetched.
+    #[test]
+    fn a_best_build_that_finishes_after_a_store_write_is_rebuilt() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        app.best.item = "T4_SOUL".to_string();
+        app.best.needs_refresh = false;
+        app.best.loading = true;
+        app.data_version = DataVersion(Some(7));
+
+        let (tx, rx) = channel();
+        app.best.receiver = Some(rx);
+        let built = BestResult {
+            board: Board::from_quotes(
+                "T4_SOUL",
+                1,
+                0,
+                ServerId::Asia,
+                albion_rust_market::BoardSource::Local,
+                9_000,
+                Vec::new(),
+            ),
+            warning: None,
+            item: "T4_SOUL".to_string(),
+            local_version: 5,
+            freshness: Vec::new(),
+        };
+        tx.send(Ok(built)).unwrap();
+
+        app.poll_best_fetch();
+        assert!(
+            app.best.needs_refresh,
+            "a board built for an older version must be queued for rebuild"
+        );
+        assert_ne!(
+            app.best.local_version,
+            Some(5),
+            "the stale build version must not be stamped as current"
+        );
+    }
+
+    #[test]
+    fn a_best_build_for_the_current_version_is_not_rebuilt() {
+        let ctx = egui::Context::default();
+        let store = Store::open_in_memory().expect("open store");
+        let mut app = test_app(store, &ctx);
+        app.best.item = "T4_SOUL".to_string();
+        app.best.signature = app.best_signature();
+        app.best.needs_refresh = false;
+        app.best.loading = true;
+        app.data_version = DataVersion(Some(7));
+
+        let (tx, rx) = channel();
+        app.best.receiver = Some(rx);
+        let built = BestResult {
+            board: Board::from_quotes(
+                "T4_SOUL",
+                1,
+                0,
+                ServerId::Asia,
+                albion_rust_market::BoardSource::Local,
+                9_000,
+                Vec::new(),
+            ),
+            warning: None,
+            item: "T4_SOUL".to_string(),
+            local_version: 7,
+            freshness: Vec::new(),
+        };
+        tx.send(Ok(built)).unwrap();
+
+        app.poll_best_fetch();
+        assert!(!app.best.needs_refresh, "a current board needs no rebuild");
+        assert_eq!(app.best.local_version, Some(7));
     }
 }

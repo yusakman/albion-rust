@@ -515,6 +515,12 @@ Fix it either way:
 - The header shows the location and its **source** (`decoded`, `seeded` or
   `pinned`), so you can tell a zone-learned city from a restored or pinned one.
 
+Travelling between cities while capture is running needs **no Stop/Start**: a
+real city change re-keys the decoder state and the next market open is
+attributed to the city you arrived in. A walk inside one city (market <-> bank
+<-> hub, or any of the zone ids in the table below) is the same market session
+and keeps the decoder state, so nothing captured across that bounce is lost.
+
 #### Location ids
 
 A city can be reported under its **market** zone, its **city** zone, or a

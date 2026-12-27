@@ -159,6 +159,14 @@ impl SessionState {
     fn apply_location_signal(&mut self, raw: &str) -> bool {
         let location = location_from_cluster_param(raw);
         if !location.is_empty() {
+            let canonical = crate::location::canonical_location(&location);
+            tracing::info!(
+                raw,
+                location = %location,
+                city = %canonical,
+                was = %self.location_id,
+                "location_signal"
+            );
             if self.location_pinned && self.location_id != location {
                 tracing::info!(
                     was = %self.location_id,
